@@ -1,0 +1,339 @@
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap');
+
+:root {
+  font-family: 'DM Sans', 'Noto Sans SC', system-ui, sans-serif;
+  color: #172033;
+  background: #f4f6fa;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --surface-soft: #f8fafc;
+  --border: #e4e9f1;
+  --text: #172033;
+  --muted: #718096;
+  --primary: #3657d6;
+  --primary-dark: #2844b4;
+  --success: #138a63;
+  --warning: #c47a0a;
+  --danger: #d34155;
+  --sidebar: #0d1526;
+  --shadow: 0 12px 32px rgba(20, 35, 65, 0.07);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; min-height: 100vh; }
+button, input, select, textarea { font: inherit; }
+button, a { -webkit-tap-highlight-color: transparent; }
+a { color: inherit; text-decoration: none; }
+h1, h2, h3, p { margin-top: 0; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 3px solid rgba(54, 87, 214, 0.25);
+  outline-offset: 2px;
+}
+
+.shell { min-height: 100vh; }
+.sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: 248px;
+  padding: 28px 18px 20px;
+  background: radial-gradient(circle at 0 0, #1c2c50 0, var(--sidebar) 42%);
+  color: #dbe4f5;
+  display: flex;
+  flex-direction: column;
+  z-index: 30;
+}
+.brand { display: flex; align-items: center; gap: 12px; padding: 0 10px 30px; }
+.brand-mark {
+  width: 38px; height: 38px; display: grid; place-items: center; border-radius: 11px;
+  background: linear-gradient(135deg, #6c86ff, #3657d6); font-weight: 700; font-size: 20px;
+  box-shadow: 0 8px 24px rgba(54, 87, 214, 0.35);
+}
+.brand strong { display: block; font-size: 19px; letter-spacing: -0.4px; color: #fff; }
+.brand small { display: block; margin-top: 2px; font-size: 11px; color: #8492ad; letter-spacing: 2px; }
+.nav-list { display: grid; gap: 5px; }
+.nav-item {
+  display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 9px;
+  font-size: 13px; color: #91a0bb; transition: 160ms ease;
+}
+.nav-item:hover { background: rgba(255,255,255,.05); color: #e9efff; }
+.nav-item.active { background: rgba(91, 118, 231, .18); color: #fff; box-shadow: inset 3px 0 #7087ff; }
+.nav-icon { width: 20px; text-align: center; font-size: 17px; color: #7185c6; }
+.nav-item.active .nav-icon { color: #91a4ff; }
+.sidebar-footer { margin-top: auto; padding-top: 24px; }
+.backend-state { padding: 12px 14px; font-size: 11px; color: #8492ad; border-top: 1px solid rgba(255,255,255,.07); }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; }
+.dot.success { background: #35d09b; box-shadow: 0 0 10px rgba(53,208,155,.5); }
+.dot.warning { background: #f0b64c; }
+.user-row { display: flex; align-items: center; gap: 10px; padding: 12px 10px 0; }
+.avatar {
+  display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: 10px;
+  background: #263657; color: #dce6ff; font-size: 13px; font-weight: 700; flex: none;
+}
+.avatar.small { width: 30px; height: 30px; border-radius: 50%; background: #e8edff; color: var(--primary); }
+.user-name { font-size: 13px; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+/* icon-button 也是可点击控件，无边框时看起来像纯文本，容易被忽略（如侧栏退出）。 */
+.icon-button {
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer;
+  width: 32px; height: 32px; border-radius: 8px; font-size: 18px; display: inline-grid; place-items: center;
+}
+.icon-button:hover:not(:disabled) { border-color: #bfcbea; background: #f4f7fd; color: var(--text); }
+/* 深色侧栏里要沿用外壳，但配色换成亮色描边。 */
+.sidebar .icon-button { border-color: rgba(255, 255, 255, .16); background: rgba(255, 255, 255, .06); color: #c5d2ea; }
+.sidebar .icon-button:hover { border-color: rgba(255, 255, 255, .3); background: rgba(255, 255, 255, .12); color: #fff; }
+.main-column { margin-left: 248px; }
+.topbar {
+  height: 68px; background: rgba(255,255,255,.88); backdrop-filter: blur(12px); border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: 20;
+}
+/* 顶栏内容与 .content 共用同一 max-width/padding，宽屏下左侧文字才不会与页面标题错开。 */
+.topbar-inner {
+  max-width: 1480px; margin: 0 auto; padding: 0 36px; height: 100%;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+}
+.breadcrumb { color: #8a96a9; font-size: 12px; }
+.breadcrumb span { margin: 0 8px; color: #c0c8d5; }
+.topbar-right { display: flex; align-items: center; gap: 12px; }
+.topbar-user { font-size: 12px; color: var(--text); font-weight: 600; }
+.security-label { font-size: 11px; color: var(--success); background: #eaf8f2; padding: 5px 9px; border-radius: 5px; }
+.mobile-menu { display: none; }
+.content { max-width: 1480px; margin: 0 auto; padding: 34px 36px 60px; }
+
+.page-header { display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; margin-bottom: 28px; }
+.eyebrow { margin-bottom: 8px; color: #8592aa; font-size: 10px; letter-spacing: 2px; font-weight: 700; }
+h1 { margin-bottom: 8px; font-size: 27px; line-height: 1.2; letter-spacing: -.7px; }
+.page-subtitle { margin: 0; color: var(--muted); font-size: 13px; }
+/* 按钮有 min-height，混排纯文本提示时若不居中，行高差会让提示文字看起来掉齐。 */
+.page-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.scan-note { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 11px; }
+.scan-note::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+.member-tag { margin-left: 8px; font-style: normal; font-size: 9px; color: var(--primary); }
+
+.btn {
+  border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 8px;
+  min-height: 38px; padding: 9px 15px; font-size: 12px; font-weight: 600; cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; transition: 150ms ease;
+}
+.btn:hover:not(:disabled) { border-color: #bfcbea; transform: translateY(-1px); box-shadow: 0 5px 14px rgba(33,50,90,.08); }
+.btn:disabled { opacity: .55; cursor: not-allowed; }
+.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+.btn.primary:hover:not(:disabled) { background: var(--primary-dark); }
+.btn.danger { color: var(--danger); border-color: #f0ccd2; background: #fff8f9; }
+/* 次要动作仍要有外壳，否则与相邻按钮看起来不像同一类控件。 */
+.btn.ghost { border-color: #dce2ec; background: #f7f9fd; color: var(--muted); }
+.btn.ghost:hover:not(:disabled) { background: #eef2fa; color: var(--text); }
+.btn.small { min-height: 30px; padding: 5px 10px; font-size: 11px; }
+.btn.block { width: 100%; }
+
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); }
+.card-header { padding: 20px 22px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.card-header h2 { margin: 0; font-size: 15px; }
+.card-header p { margin: 5px 0 0; font-size: 11px; color: var(--muted); }
+.card-body { padding: 22px; }
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 18px; margin-bottom: 24px; }
+.metric { padding: 20px 22px; position: relative; overflow: hidden; display: flex; flex-direction: column; }
+.metric::after { content: ''; position: absolute; width: 76px; height: 76px; border-radius: 50%; right: -24px; top: -26px; background: #f0f4ff; pointer-events: none; }
+.metric-label { color: var(--muted); font-size: 11px; margin-bottom: 12px; position: relative; }
+.metric-value { font-size: 29px; font-weight: 700; letter-spacing: -1px; position: relative; overflow-wrap: anywhere; }
+.metric-badge { display: flex; align-items: center; min-height: 34px; letter-spacing: 0; font-weight: 600; }
+.metric-note { margin-top: auto; padding-top: 7px; font-size: 11px; color: #8a96a9; position: relative; overflow-wrap: anywhere; }
+.metric-note.danger { color: var(--danger); }
+.metric-note.success { color: var(--success); }
+.dashboard-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(280px, 1fr); gap: 20px; }
+.stack { display: grid; gap: 20px; }
+
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th { text-align: left; padding: 12px 16px; background: #fafbfd; color: #8995a8; font-size: 10px; letter-spacing: .6px; font-weight: 600; white-space: nowrap; }
+td { padding: 14px 16px; border-top: 1px solid #edf0f5; vertical-align: middle; }
+/* UUID 很长，换行会把整个表撑到需要横向滚动；单行省略 + title 保留完整值。 */
+.cell-uuid { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 健康巡检表：指标列文字最长，多给宽度，避免每行折成四行。 */
+.health-table th:nth-child(1) { width: 16%; }
+.health-table th:nth-child(2) { width: 20%; }
+.health-table th:nth-child(3) { width: 38%; }
+.health-table th:nth-child(4) { width: 26%; }
+/* 中文次行说明用等宽字体只会更宽，这里回到正文字体。 */
+.cell-sub.plain { font-family: inherit; }
+th.align-end, td.align-end { text-align: right }
+tbody tr:hover { background: #fafbff; }
+/* 窄窗口下表格会横向滚动：操作列粘在右边，否则 Examine/停止 会被裁到视野外。 */
+.table-wrap th.align-end:last-child,
+.table-wrap td.align-end:last-child { position: sticky; right: 0; }
+.table-wrap th.align-end:last-child { background: #fafbfd; }
+.table-wrap td.align-end:last-child { background: var(--surface); box-shadow: -10px 0 12px -12px rgba(33,50,90,.45); }
+.table-wrap tbody tr:hover td.align-end:last-child { background: #fafbff; }
+.cell-title { font-weight: 600; color: #26334c; }
+.cell-sub { display: block; color: #8c98aa; font-size: 10px; margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.row-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.progress-cell { display: flex; align-items: center; gap: 10px }
+.progress-cell .progress { flex: 1 }
+.progress-cell .progress-text { flex: none; width: 52px; text-align: right; font-size: 10px; color: #68758b; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.status-badge { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 5px; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.status-badge::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.tone-success { color: #127956; background: #eaf8f2; }
+.tone-warning { color: #a66606; background: #fff5e3; }
+.tone-danger { color: #c53549; background: #ffedf0; }
+.tone-info { color: #3657d6; background: #edf1ff; }
+.tone-neutral { color: #68758b; background: #f0f3f7; }
+
+.health-list { display: grid; gap: 14px; }
+.health-item { display: flex; align-items: flex-start; gap: 12px; }
+.health-symbol { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; flex: none; font-size: 14px; }
+.health-symbol.success { color: var(--success); background: #eaf8f2; }
+.health-symbol.warning { color: var(--warning); background: #fff5e3; }
+.health-symbol.danger { color: var(--danger); background: #ffedf0; }
+.health-item strong { display: block; font-size: 12px; margin-bottom: 4px; }
+.health-item p { margin: 0; font-size: 11px; color: var(--muted); line-height: 1.6; }
+.notice { padding: 13px 15px; border-radius: 8px; font-size: 11px; line-height: 1.7; border: 1px solid; }
+.notice.info { color: #3551a4; background: #f1f5ff; border-color: #dce5ff; }
+.notice.warning { color: #8a5c13; background: #fff9ed; border-color: #f4e2bb; }
+.notice.danger { color: #a82e40; background: #fff3f5; border-color: #f3d0d6; }
+.alert { padding: 13px 16px; border-radius: 8px; margin-bottom: 18px; font-size: 12px; }
+.alert.error { background: #fff0f2; color: #b52f43; border: 1px solid #f3cdd4; }
+.alert.success { background: #edf9f4; color: #107555; border: 1px solid #cfebdf; }
+
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px; }
+.field { display: grid; gap: 7px; }
+.field.full { grid-column: 1 / -1; }
+.field label { font-size: 11px; font-weight: 600; color: #5b687e; }
+/* 只对文本类控件铺满宽度：原来的 .field input 会连 checkbox 一起撑成
+   全宽带边框的大方块，勾选行因此比同排字段高出一截、标签基线错开。 */
+.field input:not([type='checkbox']):not([type='radio']), .field select, .field textarea {
+  width: 100%; border: 1px solid #dce2ec; background: #fff; border-radius: 7px; padding: 10px 11px;
+  color: var(--text); font-size: 12px; transition: border-color 150ms ease;
+}
+.field input[type='checkbox'], .field input[type='radio'] { width: auto; flex: none; margin: 0; }
+.field input:not([type='checkbox']):not([type='radio']):focus, .field select:focus, .field textarea:focus { border-color: #7f96ed; outline: none; box-shadow: 0 0 0 3px rgba(54,87,214,.08); }
+.field textarea { min-height: 92px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.6; }
+.field small { color: #8b97a9; font-size: 10px; line-height: 1.5; }
+.checkbox-field { display: flex; align-items: center; gap: 9px; font-size: 12px; color: #536177; font-weight: 400; }
+/* .field label 的特异度高于 .checkbox-field，需单独保证勾选行读起来是选项而不是字段名。 */
+.field label.checkbox-field { font-size: 12px; font-weight: 400; }
+.checkbox-field input { accent-color: var(--primary); width: auto; }
+/* 复选框组与同排输入框共用一个控件行，避免勾选框比输入框矮造成的行高错位。 */
+.checkbox-row { display: flex; flex-wrap: wrap; gap: 9px 20px; min-height: 38px; align-items: center; }
+.form-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border); }
+
+.disk-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 18px; }
+.disk-card { padding: 20px; display: flex; flex-direction: column; }
+/* 卡片等高由 grid 保证，按钮行贴底，同一行里的「绑定盘位」才会左右对齐。 */
+.disk-card .form-actions { margin-top: auto; }
+.disk-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+.disk-icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 10px; background: #eef2ff; color: var(--primary); font-size: 20px; }
+.disk-title { font-size: 15px; font-weight: 700; }
+.disk-path { margin-top: 4px; color: var(--muted); font-size: 11px; }
+.detail-list { display: grid; gap: 9px; margin: 0; }
+.detail-list div { display: flex; justify-content: space-between; gap: 12px; font-size: 10px; }
+.detail-list dt { color: #8a96a9; }
+.detail-list dd { margin: 0; color: #455269; text-align: right; min-width: 0; overflow-wrap: anywhere; }
+.partition-list { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); display: grid; gap: 8px; }
+.partition-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 10px; color: #6f7c90; }
+.partition-row span:last-child { flex: none; }
+.progress { height: 6px; border-radius: 99px; background: #edf0f5; overflow: hidden; }
+.progress span { display: block; height: 100%; background: linear-gradient(90deg, #5471e8, #7e96f3); border-radius: inherit; }
+
+.diagnostic-list { display: grid; gap: 14px; }
+.diagnostic { padding: 18px 20px; display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 14px; align-items: start; }
+.diagnostic h3 { margin: 0 0 6px; font-size: 13px; }
+.diagnostic p { margin: 0 0 10px; color: #617087; font-size: 11px; line-height: 1.7; }
+.diagnostic ul { margin: 0; padding-left: 18px; color: #8591a4; font-size: 10px; line-height: 1.8; }
+.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; color: #8793a6; }
+
+.plan-view { border: 1px solid var(--border); border-radius: 9px; overflow: hidden; margin-top: 16px; }
+.command-line { display: flex; gap: 12px; padding: 10px 14px; border-top: 1px solid #edf0f5; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; line-height: 1.7; overflow-x: auto; }
+.command-line:first-child { border-top: 0; }
+.command-line span { color: #a0aabc; flex: none; }
+.command-line code { color: #3e4d68; white-space: pre; }
+.two-column { display: grid; grid-template-columns: minmax(300px, .85fr) minmax(0, 1.15fr); gap: 20px; align-items: start; }
+.terminal { background: #101827; color: #d7e0f2; border-radius: 10px; padding: 18px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+.terminal .stderr { color: #ff9aa7; }
+
+.empty-state { text-align: center; padding: 56px 24px; color: var(--muted); }
+.empty-icon { display: grid; place-items: center; margin: 0 auto 14px; width: 48px; height: 48px; border-radius: 14px; background: #edf1fb; color: #7588c6; font-size: 24px; }
+.empty-state h3 { color: #445168; font-size: 14px; margin-bottom: 7px; }
+.empty-state p { font-size: 11px; margin-bottom: 18px; }
+.loading { padding: 60px; text-align: center; color: var(--muted); font-size: 12px; }
+.skeleton { color: transparent; background: linear-gradient(90deg,#eef1f6,#f8fafc,#eef1f6); background-size: 200% 100%; animation: shimmer 1.3s infinite; border-radius: 4px; }
+@keyframes shimmer { to { background-position: -200% 0; } }
+
+.modal-backdrop { position: fixed; inset: 0; z-index: 100; background: rgba(8,16,32,.55); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 24px; }
+.modal { width: min(560px, 100%); max-height: calc(100vh - 48px); background: #fff; border-radius: 14px; box-shadow: 0 24px 80px rgba(7,15,35,.3); overflow: hidden; display: flex; flex-direction: column; }
+.modal.wide { width: min(820px, 100%); }
+.modal-header { padding: 19px 22px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
+.modal-header h2 { margin: 0; font-size: 16px; }
+.modal-body { padding: 22px; overflow-y: auto; }
+/* 窄弹窗里强撑两列会让输入框挤成 200px 且与宽弹窗不一致，改为单列堆叠。 */
+.modal:not(.wide) .form-grid { grid-template-columns: 1fr; }
+
+.resolve-row { display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 14px; align-items: end; }
+.resolve-row .status-badge { align-self: center; }
+
+/* 磁盘快选：chip 固定三行结构，同一排的高度一致，不会因型号长短错开。 */
+.chip-grid { display: flex; flex-wrap: wrap; gap: 8px; min-height: 38px; align-items: stretch; }
+.disk-chip { display: grid; gap: 2px; min-width: 116px; padding: 8px 11px; border: 1px solid #dce2ec; border-radius: 9px; background: #fff; cursor: pointer; text-align: left; transition: 140ms ease; }
+.disk-chip:hover { border-color: #bfcbea; background: #f7f9ff; }
+.disk-chip strong { font-size: 12px; color: var(--text); }
+.disk-chip span { font-size: 11px; color: #455269; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.disk-chip small { font-size: 10px; color: #8a96a9; }
+.disk-chip.on { border-color: var(--primary); background: #edf1ff; box-shadow: inset 0 0 0 1px var(--primary); }
+.disk-chip.virtual:not(.on) { background: #fbfcfe; }
+/* 已挂载的盘只呈现不可选，避免用户把系统盘当空闲盘点下去。 */
+.disk-chip.busy { cursor: not-allowed; border-style: dashed; opacity: .7; }
+.disk-chip.busy:hover { border-color: #dce2ec; background: #f6f7f9; }
+.disk-empty { align-self: center; color: var(--muted); font-size: 11px; }
+
+.login-page { min-height: 100vh; display: grid; grid-template-columns: 1.05fr .95fr; background: #fff; }
+.login-story { position: relative; overflow: hidden; padding: 56px 8vw; background: radial-gradient(circle at 80% 15%, #2c4381 0, transparent 38%), linear-gradient(145deg,#101a30,#0a1120); color: #fff; display: flex; flex-direction: column; justify-content: space-between; }
+.login-story::after { content: ''; position: absolute; width: 500px; height: 500px; border: 1px solid rgba(121,146,223,.15); border-radius: 50%; right: -200px; bottom: -180px; box-shadow: 0 0 0 70px rgba(121,146,223,.03), 0 0 0 140px rgba(121,146,223,.02); }
+.login-brand { display: flex; align-items: center; gap: 12px; font-size: 21px; font-weight: 700; position: relative; z-index: 1; }
+.login-hero { position: relative; z-index: 1; max-width: 520px; }
+.login-hero .eyebrow { color: #7f93c7; }
+.login-hero h1 { font-size: clamp(34px,4.2vw,54px); line-height: 1.18; letter-spacing: -1.8px; margin-bottom: 22px; }
+.login-hero p { color: #96a5c2; font-size: 14px; line-height: 1.9; max-width: 430px; }
+.login-features { display: flex; gap: 22px; margin-top: 36px; color: #b5c1d9; font-size: 11px; position: relative; z-index: 1; }
+.login-features span::before { content: '◇'; color: #708cff; margin-right: 7px; }
+.login-copy { color: #61708f; font-size: 10px; position: relative; z-index: 1; }
+.login-panel { display: grid; place-items: center; padding: 48px; }
+.login-form { width: min(380px,100%); }
+.login-form h2 { font-size: 26px; letter-spacing: -.6px; margin-bottom: 9px; }
+.login-form > p { color: var(--muted); font-size: 12px; margin-bottom: 32px; }
+.login-form .field { margin-bottom: 18px; }
+.login-form .btn { margin-top: 8px; min-height: 44px; }
+.login-security { margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--border); display: flex; gap: 10px; align-items: center; color: #8a96a9; font-size: 10px; line-height: 1.6; }
+
+@media (max-width: 1180px) {
+  .metrics { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .disk-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .dashboard-grid, .two-column { grid-template-columns: 1fr; }
+}
+@media (max-width: 860px) {
+  .sidebar { transform: translateX(-100%); transition: transform 200ms ease; width: 248px; }
+  .sidebar.open { transform: translateX(0); }
+  .sidebar-backdrop { position: fixed; inset: 0; z-index: 25; background: rgba(8,16,32,.45); }
+  .main-column { margin-left: 0; }
+  .mobile-menu { display: inline-grid; }
+  .topbar-inner { padding: 0 18px; gap: 12px; }
+  .breadcrumb { flex: 1; }
+  .resolve-row { grid-template-columns: 1fr; }
+  .content { padding: 26px 18px 48px; }
+  .login-page { grid-template-columns: 1fr; }
+  .login-story { min-height: 330px; padding: 36px; }
+  .login-features { display: none; }
+  .login-panel { padding: 42px 24px; }
+}
+@media (max-width: 620px) {
+  .metrics, .disk-grid, .form-grid { grid-template-columns: 1fr; }
+  .page-header { align-items: flex-start; flex-direction: column; }
+  .page-actions { width: 100%; }
+  .page-actions .btn { flex: 1; }
+  .security-label { display: none; }
+  .topbar-user { display: none; }
+  .diagnostic { grid-template-columns: auto minmax(0,1fr); }
+  .diagnostic > .status-badge { grid-column: 2; justify-self: start; }
+  .card-body { padding: 17px; }
+  th, td { padding-left: 14px; padding-right: 14px; }
+}

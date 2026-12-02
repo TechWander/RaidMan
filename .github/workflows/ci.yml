@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: fmt + unit + web + CLI contract + API E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3
+
+      - name: Rust stable (with rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # Runs cargo fmt --check, cargo test --workspace --all-targets, the frontend
+      # typecheck/vitest/build, the release build, scripts/cli-compat.sh and
+      # scripts/e2e-api.sh. Real-device suites are excluded: they need root and
+      # loop devices, and CI runners must not create or destroy md arrays.
+      - name: Full non-destructive test suite
+        run: ./scripts/test-all.sh
+
+      - name: Upload web build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raidman-web-dist
+          path: web/dist
+          retention-days: 7

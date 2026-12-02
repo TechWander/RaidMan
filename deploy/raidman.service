@@ -1,0 +1,31 @@
+[Unit]
+Description=RAIDman RAID 管理服务
+After=network.target local-fs.target systemd-udev-settle.service
+Wants=local-fs.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=-/etc/raidman/raidman.env
+Environment=RAIDMAN_BIND=127.0.0.1:8787
+Environment=RAIDMAN_BACKEND=system
+Environment=RAIDMAN_WEB_ROOT=/usr/local/lib/raidman/web
+Environment=RAIDMAN_SLOT_REGISTRY=/var/lib/raidman/slots.json
+WorkingDirectory=/usr/local/lib/raidman
+ExecStart=/usr/local/bin/raidman serve
+Restart=on-failure
+RestartSec=3
+StateDirectory=raidman
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/raidman
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+NoNewPrivileges=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

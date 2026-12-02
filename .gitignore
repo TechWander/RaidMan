@@ -1,0 +1,24 @@
+# Rust build artifacts
+target/
+coverage/
+
+# Frontend dependencies and build output
+web/node_modules/
+web/dist/
+
+# Internal test scratch space: screenshots, traces, bpftrace scripts, VM keys
+.state/
+vm-artifacts/
+
+# Runtime state and local secrets
+.env
+raidman-state.json
+*.log
+*.json.tmp
+
+# Python caches used by helper scripts
+__pycache__/
+*.pyc
+
+# Editor / OS noise
+.DS_Store

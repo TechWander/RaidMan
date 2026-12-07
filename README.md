@@ -26,7 +26,7 @@ health diagnostics, recovery/migration planning with a preview step, and a web c
 
 - issues Linux md ioctls (`SET_ARRAY_INFO`, `ADD_NEW_DISK`, `RUN_ARRAY`, `GET_ARRAY_INFO`, `STOP_ARRAY`, …),
 - reads and writes sysfs (`/sys/block/md*/md/*`, `/proc/mdstat`, `/sys/class/block`),
-- parses, checksums and writes **v1.2 md superblocks itself** (`crates/core/src/md_ioctl.rs`, `superblock.rs`, `native.rs`, `discovery.rs`).
+- parses, checksums and writes **0.90 and 1.x (1.0/1.1/1.2) md superblocks itself** (`crates/core/src/md_ioctl.rs`, `superblock.rs`, `native.rs`, `discovery.rs`).
 
 The kernel still performs all RAID math, resync, recovery and reshape; nothing in userspace replaces the driver.
 `raidman-mdadm` is the Rust-native compatibility front-end — a distinct binary name so it can never be confused
@@ -55,7 +55,8 @@ Chinese-only; the screenshots below were taken against the `simulation` backend,
 **Backend**
 
 - Native md driver control via ioctl + sysfs; **no `mdadm` binary, no shell-out, no wrapper**.
-- Self-implemented v1.2 superblock read/write (including `--examine` field layout and checksums).
+- Self-implemented superblock read/write for `0.90`, `1.0`, `1.1` and `1.2` (the three 1.x placement rules,
+  super0 geometry, `--examine` field layout and checksums included).
 - Live discovery of arrays and physical disks from `/proc/mdstat`, `/sys/block`, `/sys/class/block`:
   transport (nvme/ata/usb/scsi/virtio/mmc/xen/loop), rotational vs SSD, removable, mounted, already-a-member.
   Hot-plugged disks show up on the next request without restarting the service.
@@ -64,12 +65,20 @@ Chinese-only; the screenshots below were taken against the `simulation` backend,
 **mdadm-compatible CLI (`raidman-mdadm`)**
 
 - `--create`, `--assemble`, `--build`, `--examine`, `--detail`, `--manage`, `--grow`, `--stop`, `--wait`,
-  `--action`, `--zero-superblock`, `--incremental`, `--query`, `--monitor`.
+  `--wait-clean`, `--action`, `--zero-superblock`, `--dump`, `--restore`, `--incremental`, `--query`,
+  `--monitor`, `--auto-detect` and the rest of the `--misc` family (`--run`, `--readonly`, `--readwrite`).
 - Event monitoring (`--monitor`) with the same event vocabulary as upstream (`Fail`, `RebuildStarted`,
-  `Rebuild <n>%`, `DeviceDisappeared`, `SpareActive`, `TestMessage`), delivered by mail through
-  `/usr/sbin/sendmail -t`, by `--program`, or via syslog; shares `autorebuild.pid` with the distro service.
+  `Rebuild <n>%`, `DeviceDisappeared`, `SpareActive`, `MoveSpare`, `TestMessage`), delivered by mail through
+  `/usr/sbin/sendmail -t`, by `--program`, or via syslog; shares `autorebuild.pid` with the distro service and
+  migrates a spare out of a same-`spare-group` array into a degraded one (`Monitor.c:1167-1232`).
+- `--udev-rules` regenerates the udev rule file from the `POLICY`/`PART-POLICY` lines of `mdadm.conf`,
+  byte for byte as `policy.c:836-928`: reverse-file-order traversal (`policyline()` prepends), the
+  `map_act() >= act_spare_same_slot` gate (unknown actions return `act_err` and pass), per-`path`
+  de-duplication, forced `ENV{DEVTYPE}=="part"` for `PART-POLICY`, the 1022-byte `snprintf` truncation
+  that also eats the newline, and the `.temp` + `creat(0644)` + `fsync` + `rename` write.
 - mdadm-style exit codes: `2` for argument errors, `1` for runtime errors, `0–4` for `--detail --test` health.
-- `--test` dry-run on create/build/assemble/manage/grow (a documented extension over upstream).
+- `--test` dry-run on create/build/assemble/manage/grow, matching upstream exit codes and output byte for
+  byte (the first four exit `2`; `--manage --test` follows `Manage.c:1721-1729` and is not a dry run).
 
 **Web console & REST API**
 
@@ -85,13 +94,23 @@ Chinese-only; the screenshots below were taken against the `simulation` backend,
 - **Partition-based RAID**: plan GPT partitions across several disks (1 MiB alignment, Linux RAID type `0xFD00`),
   preview the plan, then apply it; uses `sfdisk + partprobe`, and falls back to `sgdisk + kpartx` when a loop
   device has `max_part=0`.
-- **Diagnostics**: degraded arrays, faulty members, sync/reshape progress, inactive arrays, plus per-disk health
+- **Diagnostics**: degraded arrays, faulty members, sync/reshape progress, inactive arrays, sync progress that
+  stalls across separate CLI invocations (persisted sample, not just in-process state), plus per-disk health
   (always kernel state and md `bad-blocks`; SMART attributes when the system has `smartctl`).
+- **Sync-rate trend**: resync/recovery/reshape speed is sampled on every query into a bounded history, so a
+  rebuild that is *slowing down* is reported (`SYNC_SPEED_TREND`) long before it counts as stalled.
+- **Inspection report**: `raidman report` / `GET /api/report` aggregates every array and disk into one
+  archive-friendly snapshot, with `--output FILE` and `--fail-on-critical` for cron and change windows.
+- **Actionable errors**: on the `raidman` CLI a failing command prints a follow-up `raidman: 提示：…` line
+  naming the next command to run; suppressed under `--quiet`/`--json` and never printed by `raidman-mdadm`,
+  whose output must stay byte-identical to upstream.
 - **Recovery planning**: assemble, rebuild onto a healthy replacement disk, consistency check — preview first,
   execute second. Refuses to invent a recovery plan for a degraded RAID0/linear.
 - **Online migration / reshape**: RAID4↔RAID5, RAID5→RAID6 and RAID4/5/6 shape changes, with a mandatory
   metadata checkpoint plus an upstream-compatible `md_backup_data` critical-section backup file.
-- **`--array-size`, write-mostly/failfast members, `--bitmap=none`**, and other targeted options.
+- **`--array-size`, `--detail --brief` / `--examine --brief` config lines, `--assemble --scan --no-degraded`,
+  write-mostly/failfast members, internal and file-based write-intent bitmaps (`--bitmap=internal`,
+  `--bitmap=<path>`, `--bitmap-chunk`, `--delay`, `--write-behind`)**, and other targeted options.
 
 ## Quick start
 
@@ -150,7 +169,7 @@ Default layout: `/usr/local/bin/raidman`, `/usr/local/bin/raidman-mdadm`, `/usr/
 .
 ├── Cargo.toml                 # workspace: core / cli / server
 ├── crates/
-│   ├── core/                  # md ioctl + sysfs backend, v1.2 superblock, CLI parser,
+│   ├── core/                  # md ioctl + sysfs backend, 0.90/1.x superblocks, CLI parser,
 │   │                          # discovery, slot identity, diagnostics, health,
 │   │                          # recovery/migration planning, partition planning
 │   ├── server/                # Axum REST API, JWT auth, audit log, static SPA hosting
@@ -159,7 +178,7 @@ Default layout: `/usr/local/bin/raidman`, `/usr/local/bin/raidman-mdadm`, `/usr/
 │           ├── mdadm.rs       # -> raidman-mdadm (native compatibility front-end)
 │           └── raidman.rs     # -> raidman (advanced CLI + `serve`)
 ├── web/                       # Vue 3 + TypeScript + Vite SPA
-├── scripts/                   # dev, install, test-all, cli-compat, e2e-api,
+├── scripts/                   # dev, install, test-all, cli-compat, cli-hints, e2e-api,
 │                              # integration-test, mdadm-parity, vm-test
 ├── deploy/                    # raidman.service, raidman.env.example, nginx.conf.example
 └── docs/                      # feature audit, performance comparison, screenshots
@@ -240,6 +259,10 @@ sudo ./target/release/raidman --json slots resolve --selector A1
 sudo ./target/release/raidman --json diagnose /dev/md0
 sudo ./target/release/raidman health
 
+# one-shot inspection report for every array and disk (JSON snapshot, cron-friendly exit code)
+sudo ./target/release/raidman report --output /var/backups/raidman-report.json
+sudo ./target/release/raidman report --fail-on-critical
+
 # recovery: plan first, then re-run with --execute
 sudo ./target/release/raidman --json recover --array /dev/md0 --replacement /dev/sdd
 sudo ./target/release/raidman recover --array /dev/md0 --replacement /dev/sdd --execute
@@ -267,6 +290,15 @@ $ sudo raidman health
   证据：kernel_state=running、collector=none（未安装 smartmontools，仅内核信号）
 ```
 
+A failed command also prints the next command to run. The hint text is the project's own and never appears on
+`raidman-mdadm`, under `--quiet`, or under `--json`:
+
+```console
+$ raidman diagnose md-not-here
+raidman: 未找到资源: 未找到阵列: md-not-here
+raidman: 提示：先用 `raidman list` 或 /proc/mdstat 确认选择器；超级块在位但未装配时用 `raidman recover` 生成装配计划
+```
+
 ## REST API
 
 All protected endpoints require `Authorization: Bearer <access_token>`.
@@ -291,6 +323,7 @@ curl -sS http://127.0.0.1:8787/api/arrays -H "Authorization: Bearer $TOKEN"
 | GET | `/api/arrays/{name}` | yes | array detail |
 | GET | `/api/arrays/{name}/diagnostics` | yes | per-array diagnostics |
 | GET | `/api/diagnostics` | yes | fleet-wide diagnostics |
+| GET | `/api/report` | yes | one-shot inspection report: arrays + disks + findings, machine-readable |
 | GET | `/api/disks` | yes | disks and partitions with transport/media/mount/member flags |
 | GET | `/api/disks/health` | yes | disk health (kernel + md bad-blocks + optional SMART); `?refresh=1` bypasses the 120 s cache |
 | POST | `/api/arrays/create` | yes | create array |
@@ -330,6 +363,8 @@ Request and response types live in `crates/server/src/api.rs` and `web/src/api/t
 | `RAIDMAN_BACKEND` | `system` | `system` (native md) or `simulation` / `sim` / `mock` |
 | `RAIDMAN_STATE_FILE` | – | simulation state file; in-memory when unset |
 | `RAIDMAN_SLOT_REGISTRY` | `/var/lib/raidman/slots.json` | slot identity registry |
+| `RAIDMAN_SYNC_WATCHDOG_STATE` | `/var/lib/raidman/sync-watchdog.json` | persisted sync-stall samples; falls back to `/tmp/raidman-sync-watchdog-<uid>.json` when that directory is not writable |
+| `RAIDMAN_SYNC_SPEED_STATE` | `/var/lib/raidman/sync-speed.json` | persisted sync-rate history behind `SYNC_SPEED_TREND`; same `/tmp` fallback rule |
 | `RAIDMAN_BIND` | `127.0.0.1:8787` | REST/Web listen address |
 | `RAIDMAN_WEB_ROOT` | `web/dist` | built SPA directory |
 | `RAIDMAN_ADMIN_USER` | `admin` | administrator name |
@@ -347,7 +382,7 @@ compatibility tests deliberately set them to invalid paths to prove the point.
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --all-targets      # 131 unit/API tests
+cargo test --workspace --all-targets      # 257 unit tests (251 core + 6 server)
 cargo build --workspace --release
 
 npm --prefix web ci
@@ -361,7 +396,8 @@ npm --prefix web run build
 Individual suites:
 
 ```bash
-./scripts/cli-compat.sh                   # 18 mdadm-style contract cases
+./scripts/cli-compat.sh                   # 177 mdadm-style contract cases
+./scripts/cli-hints.sh                    # 4 error-hint contract cases (advanced CLI only)
 SKIP_BUILD=1 ./scripts/e2e-api.sh         # 45 API checks against an isolated simulation backend
 sudo env RAIDMAN_ALLOW_DESTRUCTIVE=1 ./scripts/integration-test.sh   # real loop devices
 sudo ./scripts/mdadm-parity.sh            # side-by-side comparison with upstream mdadm
@@ -376,45 +412,126 @@ a comparison reference.
 
 The reference baseline is upstream `mdadm - v4.3` (Ubuntu `4.3-1ubuntu2.1`). `scripts/mdadm-parity.sh` runs
 both implementations against the same loop devices and compares exit codes, stdout/stderr, sysfs state,
-settled v1.2 superblock fields and cross-implementation `--examine` results.
+settled superblock fields (0.90 and 1.x) and cross-implementation `--examine` results.
 
-Latest recorded full run: **135 cases, 0 failures** — 112 byte-for-byte identical, 23 matching a documented
-known-boundary marker. The exhaustive per-mode and per-option matrix, the marker definitions and the
-verification logs are maintained in [README.zh-CN.md](README.zh-CN.md#已知边界与-mdadm-兼容矩阵) and
+Latest recorded full run (parity-v51, binary md5 `a19bee86…`): **551 cases, 0 failures, 0 unclassified
+format diffs** — 550 byte-for-byte identical, 1 hitting a documented known-boundary marker. The suite grew
+from 151 cases at parity-v14 by adding the bitmap chain (internal and file-based), `0.90`/`1.0`/`1.1`
+metadata, named arrays (`/dev/md/<name>` + `/run/mdadm/map`), `--dump`/`--restore`, the config-file warning
+family, the parse-time syntax gates, the create-time filesystem/partition-table checks, the whole
+`--incremental` chain (`Incremental.c:49-644`, 25+ cases) and the POLICY-line → `--udev-rules` generator
+(`policy.c:479-928`). Since then (parity-v46 → v51, 414 → 551 cases without dropping one) the suite picked
+up the POLICY `auto=` consumer gate (`incpol-*`/`scanpol-*`, 24), the checksum-agnostic superblock read side
+(`csum*`, 33), the `--force` assembly semantics (`force-*`, 28), the `--grow` gate order with the RAID1
+shortcut and linear `--add` (`grow*`, 35), the `--stop` busy cases (`stopbusy-*`, 8), the event-margin
+messages (`marg-*`, 4) and the `--add` bitmap-area copy (`addbm-*`, 3). Since parity-v40 the comparator no
+longer folds the bare program name at the start of a line, so the compile-time `Name[] = "mdadm"` prefix
+(`mdadm.c:41`) is compared literally; the `PARITY-FORMAT` bucket also stopped passing unregistered cases.
+The exhaustive per-mode and per-option matrix, the marker definitions and the verification logs are
+maintained in [README.zh-CN.md](README.zh-CN.md#已知边界与-mdadm-兼容矩阵) and
 [docs/feature-audit.md](docs/feature-audit.md).
 
 Known boundary markers accepted by the parity script:
 
 | Marker | Meaning |
 |---|---|
-| `PARITY-FORMAT` | wording of help/version/prompt text differs; runtime semantics match |
-| `PARITY-MD-NAME` | auto-assembly device name (`/dev/md/<name>` + udev wait vs `/dev/mdN`) |
-| `PARITY-MISC` | `--misc` is not implemented and is rejected explicitly |
-| `PARITY-INCREMENTAL` | incremental assembly is local only: no udev integration, policy files or containers |
-| `PARITY-TEST-EXTENSION` | `--test` dry-run on create/build/assemble/grow is an extension |
-| `PARITY-MANAGE-TEST` | `--manage --test` is strictly side-effect free |
-| `PARITY-MEMBER-FLAGS` | write-mostly / failfast / readwrite member flags are extensions |
-| `PARITY-CREATE-EXISTING` | create onto an active/incompatible array is refused earlier than upstream |
-| `PARITY-UPSTREAM-BUG` | upstream may abort (exit 134) on `--query` of an inactive md node; RAIDman returns 1 |
-| `PARITY-GROW-SHRINK` | shrinking `raid-devices` (RAID6→RAID5) is out of scope |
-| `PARITY-KERNEL-RESHAPE-LEAK` | kernel md/raid5 reshape deadlock, reproduced identically by upstream mdadm |
+| `PARITY-GROW-SHRINK` | shrinking `raid-devices` (RAID6→RAID5) is out of scope — hit by the `grow-shrink` case (the only known-boundary case in parity-v51) |
+| `PARITY-KERNEL-RESHAPE-LEAK` | name used in the stress/perf records for a kernel md/raid5 reshape deadlock that upstream mdadm reproduces identically; not an implementation difference and not scored per case |
+| `PARITY-UPSTREAM-BUG` | registered for `query-inactive`, but no parity-v51 case hits it: with the current harness reset the node is gone after `--stop`, so both sides print `cannot open /dev/md124: No such file or directory` and the case is byte-identical. The upstream crash it documents is real and still not replicated — on a node that exists while the array has no level, upstream `--query` reaches `map_num_s()` with `UnSet` and dies on `assert(ret)` at `maps.c:213` (exit 134, seen in parity-v41), whereas the candidate prints `does not appear to be active.` and exits 1 |
+| `PARITY-FORMAT`, `PARITY-MISC`, `PARITY-TEST-EXTENSION` | still classified by the script, but no parity-v51 case hits them: help and prompt text is transcribed verbatim (`crates/core/src/help.rs`), the `--misc` family and the `--test` exit codes match upstream. Unregistered format diffs now fail the run instead of being silently accepted |
+
+### End-to-end performance against upstream
+
+Same VM, same loop devices, warm cache, alternating A/B, **15 rounds** per scenario, median of wall clock.
+The delivery baseline below (`/tmp/raidman-mdadm` md5 `a19bee86…`) is the same pair of binaries used for
+the full parity run (parity-v51 = 551 cases / 550 byte-identical / 1 known boundary / **0 fail**) and for
+`scripts/test-all.sh`; all 300 samples (10 scenarios × 15 rounds × 2 sides) are in `.state/bench-v22.csv`
+with nothing dropped (`rc != 0`: 0 samples):
+
+| scenario | candidate / upstream median | ratio | note |
+|---|---|---|---|
+| `--detail` | 0.27 s / 0.49 s | **0.55** | per-op 4.9 ms → 2.7 ms; candidate slower in 0 of 15 rounds, sample ranges disjoint |
+| `--monitor --oneshot` | 0.13 s / 0.20 s | **0.65** | per-op 4.0 ms → 2.6 ms; also 0/15 slower and disjoint |
+| `--zero-superblock` | 0.03 s / 0.04 s | 0.75 | paired median −0.01 s |
+| `--create` RAID1 | 0.04 s / 0.04 s | 1.00 | at the 10 ms timer resolution |
+| `--create` RAID5 (4 disks) | 0.05 s / 0.05 s | 1.00 | |
+| reshape total (`--grow` + `--wait`) | 3.22 s / 3.08 s | 1.05 | both sides get hit by the kernel reshape long tail (upstream max 17.52 s, candidate max 30.13 s); paired median +0.12 s |
+| `--examine` | 0.92 s / 0.87 s | 1.06 | the only scenario with a consistent direction (11/15 rounds slower, per-op 8.7 ms → 9.2 ms); §3.10 of [docs/perf-comparison.md](docs/perf-comparison.md) and §23 of [docs/feature-audit.md](docs/feature-audit.md) trace it to process start, not to the read path — the candidate issues a third fewer syscalls per `--examine` (145 vs 219) but pays ~0.6 ms more before `main()` |
+| `--assemble --scan` (3 arrays / 6 disks) | 0.14 s / 0.13 s | 1.08 | the previous **0.01 is retracted**: upstream's stable 13.9 s was `util.c:1168 wait_for()` backing off on stale `/dev/mdNNN` nodes that an older harness reset left behind, not a real cost (see item 9 of §8 in [docs/perf-comparison.md](docs/perf-comparison.md)) |
+| `--grow` return of the caller | 0.13 s / 0.09 s | 1.44 | paired median only +0.01 s; one candidate round took 0.77 s, ranges overlap (0.06–0.18 vs 0.09–0.77) |
+| `--stop` | 0.03 s / 0.02 s | 1.50 | below the timer resolution (two quanta) |
+
+Only `--detail` and `--monitor` are reported as a real advantage; for the remaining scenarios the paired
+round difference is within ±0.02 s and both sample ranges overlap, so their median ratios (1.05–1.50) are
+read as the same tier — `--examine` is the exception that was measured down to the syscall level rather
+than explained away. Peak RSS: 4124–4848 kB for the candidate, 3216–3632 kB for upstream.
+
+Five landed optimizations — adaptive `wait_for_idle` stepping, an idle fast path for
+`--wait`/`--wait-clean`, `ensure_quiescent()` in place of a fixed 50 ms settle window, an early exit
+in the kernel member slot scan (1025 ioctls → 5 per reshape), and passing the upstream LCM value
+instead of the amplified critical section to the stripe cache sizing — took the reshape path from
+13.75× of upstream down to the same tier (v22: 1.05 end-to-end with both sides showing the kernel long
+tail, 1.44 for the caller return whose paired median is only +0.01 s). Three further
+changes were **rejected by measurement**: lowering the
+required stripe cache (faster only because the kernel then refused the reshape with `ENOSPC`,
+caught by parity), the assumption that upstream's resident monitor warms sysfs for `--grow`
+(disproved by a same-round A/B), and `lto = "fat"` (binary 4% smaller, startup floor unchanged:
+2072/2038 µs vs 1979/2084 µs for `--version`, i.e. inside the noise — see §23.3 of
+[docs/feature-audit.md](docs/feature-audit.md)). The residual `--grow` gap is three `suspend_*` writes that
+upstream skips through its `No restriping needed` branch; it is smaller than the measured
+round-to-round noise (−38 to +95 ms), so the reshape state machine was deliberately left alone.
+Every number above is tied to the harness version: once the reset semantics changed (`vm_stop_all_md`,
+dangling-node cleanup, naming decoupled from a fixed slot), the figures of earlier rounds are not
+comparable across rounds.
+Raw measurements, the `strace -ttt -T` attribution and the measurement caveats (10 ms timer
+quantum, dropped samples, stale `/dev/mdNNN` nodes, cross-session drift) are in
+[docs/perf-comparison.md](docs/perf-comparison.md); the feature-gap review that produced the landed
+items (`--brief`, `--array-size`, `--no-degraded`, `--quiet`, persistent stall detection, inspection
+report, error hints, sync-speed trend) is in [docs/feature-audit.md](docs/feature-audit.md).
 
 ## Limitations (please read before production use)
 
-- **Metadata**: v1.2 only. Other `--metadata` formats are rejected rather than guessed.
-- **Bitmaps**: only `--bitmap=none`; internal and file-based bitmaps and `--bitmap-chunk` are rejected.
+- **Metadata**: `0.90`, `1.0`, `1.1` and `1.2` are serialised and parsed natively (default `1.2`, the
+  `1.20`/`0.9` spellings accepted), including super0 geometry, the three 1.x placements, checksums and the
+  `--update=metadata` 0.90→1.0 conversion. External layouts (`imsm`, `ddf`, `gpt`, `mbr`) are rejected rather
+  than guessed — those paths need container and platform-firmware interfaces.
+- **Bitmaps**: internal (`--bitmap=internal`) and file-based (`--bitmap=<path>`, upstream `CreateBitmap` +
+  `SET_BITMAP_FILE`) write-intent bitmaps are implemented for create/build/grow/assemble together with
+  `--bitmap-chunk`, `--delay` and `--write-behind`; cluster-md (`--bitmap=clustered`, `--nodes`) is refused.
   Upstream auto-enables an internal write-intent bitmap above 100 GiB for RAID1/4/5/6/10, so `--examine`
-  "Unused Space / Bad Block Log" lines at that size tier will differ unless you pass `--bitmap=none` explicitly.
-- **Online reshape**: RAID4/5/6 shape changes and RAID4↔RAID5, RAID5→RAID6 only. Same-level online growth of
+  "Unused Space / Bad Block Log" lines at that size tier follow whichever bitmap mode you choose; pass
+  `--bitmap=none` (upstream `--bitmap=no`) to keep the bitmap out of the superblock.
+- **Online reshape**: RAID4/5/6 shape changes and RAID4↔RAID5, RAID5→RAID6 only. Reducing `raid-devices`
+  (RAID6→RAID5) is refused — it is the one remaining parity boundary marker. Same-level online growth of
   RAID0, RAID1 and RAID10 is refused; RAID0/linear `--size` changes and RAID0 `--size=max` are refused.
   Whether a takeover actually works depends on your kernel; unverified combinations must not be tried on production data.
 - **`--assemble --force`** permits assembling from members with mismatched event counts; that is a degraded
   assembly, not a data repair, and does not guarantee an automatic full rebuild.
 - **Disk health** has no built-in SMART stack: SMART metrics come from the system `smartctl`. Without it, only
   kernel-level conclusions are reported, and "no collector" is displayed separately from "checks passed".
-- **Not implemented**: `--misc`, `--detail-platform`, `--auto-detect`, `--update`, `--slot`, `--homecluster`,
-  `--write-behind`, `--consistency-policy`, container/IMSM handling, `MONITORDELAY` and the `ARRAY` spare-
-  pool options, udev-based incremental assembly.
+  Collection happens on API/CLI requests and is cached for 120 s — the service runs no timer of its own and
+  keeps no per-disk history, loop devices skip SMART, and the thresholds (60/70 °C, 80/95 %, pending or
+  uncorrectable sectors > 0, remapped > 0) are fixed rather than configurable.
+- **Monitoring and config**: `MONITORDELAY` and the `ARRAY` `spare-disks=`/`spare-group=` lines feed the polling
+  interval, the expected-spare count and the event output, and the cross-array spare capture of
+  `Monitor.c:1167-1232` is implemented (`try_spare_migration()` → `check_donor()` → `choose_spare()` →
+  `move_spare()`): a degraded array with no spare of its own pulls the first spare out of a same-group array
+  and reports `MoveSpare`. `--oneshot`/`--no-sharing` switch sharing off exactly as upstream does
+  (`mdadm.c:869-882`), and an `ARRAY` line still needs an identity keyword to be kept at all
+  (`config.c:634-638`). What is missing is `devid_policy()`: domains contributed by `POLICY` lines are not
+  consulted, so a host that relies on udev/POLICY domains can see upstream refuse a migration that
+  RAIDman performs.
+- **Not implemented**: external metadata containers (IMSM/DDF) and `--detail-platform`, the policy-lookup
+  side of `POLICY` lines (`disk_policy()`/`devid_policy()`, `policy.c:192-441` — the rules are parsed and
+  emitted by `--udev-rules`, but create/assemble/incremental/monitor do not consult them yet), reshape
+  continuation for `--freeze-reshape`/`--invalid-backup` (accepted at parse time, not dispatched),
+  `--update=revert-reshape` and `--update=nodes`, udev event integration (`Monitor.c:364`
+  `udev_wait_for_events()`), `--write-journal`/`--add-journal`,
+  `--consistency-policy` on create, `--write-zeroes`, `--sparc2.2`, and the auxiliary programs (`raid6check`,
+  `test_restripe`, `swap_super`, `probe_roms`). `--slot` and `--member` are **not mdadm 4.3 options** — upstream
+  also answers `unrecognized option`, and RAIDman rejects them the same way. `--misc`, `--auto-detect`,
+  `--update` (assemble-time superblock fixes) and `--homecluster` are implemented on upstream's own success and
+  error paths, not refused.
 - **Server**: single administrator account, audit log held in memory (lost on restart), no login rate limiting
   or multi-tenancy yet.
 - A kernel defect in md/raid5 reshape (`recovery_active` underflow → `md_do_sync` hang) was reproduced on

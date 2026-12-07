@@ -72,6 +72,9 @@ impl RaidService {
         if let Some(stalled) = self.record_sync_progress(&array) {
             diagnostics.push(sync_stall_diagnostic(&array, stalled));
         }
+        if let Some(trend) = record_sync_speed_diagnostic(&array) {
+            diagnostics.push(trend);
+        }
         Ok((array, diagnostics))
     }
 
@@ -87,6 +90,9 @@ impl RaidService {
             let mut diagnostics = analyze_array(array);
             if let Some(stalled) = self.record_sync_progress(array) {
                 diagnostics.push(sync_stall_diagnostic(array, stalled));
+            }
+            if let Some(trend) = record_sync_speed_diagnostic(array) {
+                diagnostics.push(trend);
             }
             let severity = diagnostics
                 .iter()
@@ -151,6 +157,8 @@ impl RaidService {
         // 巡检能看到全部阵列，顺手清掉已消失/已同步结束阵列的遗留记录：否则
         // 一次断电或阵列下线后，旧记录会让后续查询一直误报停滞。
         self.prune_sync_records(&syncing);
+        // 速率序列与停滞记录同生命周期：同步结束或阵列下线后就再无意义。
+        prune_speed_histories_at(&sync_speed_path(), &syncing);
 
         summary.disks = disks.len();
         summary.unhealthy_disks = disks
@@ -680,6 +688,196 @@ fn prune_sync_records_at(path: &Path, syncing: &BTreeSet<String>) -> usize {
         write_sync_records(path, &records);
     }
     before - records.len()
+}
+
+/// 同步速率的一个采样点：墙钟秒 + 内核 `md/sync_speed`（KiB/s）。用墙钟是为了
+/// 让 cron 里的多次 `raidman diagnose`（每次都是新进程）能拼出同一条时间序列。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SyncSpeedSample {
+    at_unix: i64,
+    speed_kib: u64,
+}
+
+/// 趋势判定的最小样本数与最小时间跨度：单点抖动（内核刚起同步时速度爬坡）不足以
+/// 说明问题，两个点也不足以区分“慢”与“正在变慢”。
+pub const SYNC_SPEED_MIN_SAMPLES: usize = 3;
+pub const SYNC_SPEED_MIN_WINDOW_SECS: i64 = 60;
+/// 每个阵列最多留多少个采样点，防止状态文件无界增长。
+pub const SYNC_SPEED_MAX_SAMPLES: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SyncSpeedTrend {
+    Accelerating,
+    Steady,
+    Decelerating,
+}
+
+impl SyncSpeedTrend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Accelerating => "加速",
+            Self::Steady => "平稳",
+            Self::Decelerating => "减速",
+        }
+    }
+}
+
+/// 前半段均值与后半段均值比较，±40% 以内算平稳：loop/机械盘在同步过程中的瞬时
+/// 速度波动经常超过 20%，阈值再低就会把正常抖动报成趋势。
+/// 返回 (趋势, 前半均值, 后半均值)，样本不足时 None。
+fn evaluate_sync_speed_trend(samples: &[SyncSpeedSample]) -> Option<(SyncSpeedTrend, u64, u64)> {
+    if samples.len() < SYNC_SPEED_MIN_SAMPLES {
+        return None;
+    }
+    let (first, last) = (samples.first()?, samples.last()?);
+    if last.at_unix - first.at_unix < SYNC_SPEED_MIN_WINDOW_SECS {
+        return None;
+    }
+    let mid = samples.len() / 2;
+    let average = |range: &[SyncSpeedSample]| -> u64 {
+        let sum: u64 = range.iter().map(|sample| sample.speed_kib).sum();
+        sum / range.len() as u64
+    };
+    let early = average(&samples[..mid]);
+    let late = average(&samples[mid..]);
+    let trend = if late * 5 < early * 3 {
+        SyncSpeedTrend::Decelerating
+    } else if late * 5 > early * 8 {
+        SyncSpeedTrend::Accelerating
+    } else {
+        SyncSpeedTrend::Steady
+    };
+    Some((trend, early, late))
+}
+
+/// 追加一次采样：同一秒的重复观测覆盖旧值（CLI 与常驻 monitor 可能同时写），
+/// 速度未知（内核尚未报出）时只回读历史、不写点，返回截至本轮的完整序列。
+fn append_speed_sample(
+    mut history: Vec<SyncSpeedSample>,
+    now_unix: i64,
+    speed_kib: Option<u64>,
+) -> Vec<SyncSpeedSample> {
+    if let Some(speed) = speed_kib {
+        history.retain(|sample| sample.at_unix != now_unix);
+        history.push(SyncSpeedSample {
+            at_unix: now_unix,
+            speed_kib: speed,
+        });
+        history.sort_by_key(|sample| sample.at_unix);
+        let overflow = history.len().saturating_sub(SYNC_SPEED_MAX_SAMPLES);
+        history.drain(0..overflow);
+    }
+    history
+}
+
+// 速率历史与停滞记录分文件存放：两者的生命周期不同（停滞记录按百分比重建即失效，
+// 速率序列要跨过进度推进一直留着），混在一个结构里会让 f4 的判定被牵连。
+fn sync_speed_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("RAIDMAN_SYNC_SPEED_STATE") {
+        return PathBuf::from(path);
+    }
+    let uid = unsafe { libc::getuid() };
+    if Path::new("/var/lib/raidman").is_dir() {
+        return PathBuf::from("/var/lib/raidman/sync-speed.json");
+    }
+    PathBuf::from(format!("/tmp/raidman-sync-speed-{uid}.json"))
+}
+
+fn read_speed_histories(path: &Path) -> BTreeMap<String, Vec<SyncSpeedSample>> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_speed_histories(path: &Path, histories: &BTreeMap<String, Vec<SyncSpeedSample>>) {
+    let Ok(bytes) = serde_json::to_vec_pretty(histories) else {
+        return;
+    };
+    let temporary = path.with_extension("json.tmp");
+    let _ = std::fs::write(&temporary, bytes);
+    let _ = std::fs::rename(&temporary, path);
+}
+
+fn prune_speed_histories_at(path: &Path, syncing: &BTreeSet<String>) -> usize {
+    let mut histories = read_speed_histories(path);
+    let before = histories.len();
+    histories.retain(|key, _| syncing.contains(key));
+    if histories.len() != before {
+        write_speed_histories(path, &histories);
+    }
+    before - histories.len()
+}
+
+/// 速率趋势诊断：只在同步中采样，样本不足时静默返回 None（不制造噪音）。
+/// 减速单独给 Warning——它是“还没停滞但正在变慢”的早期信号，比 SYNC_STALLED 早得多。
+fn record_sync_speed_diagnostic(array: &RaidArray) -> Option<Diagnostic> {
+    let path = sync_speed_path();
+    let mut histories = read_speed_histories(&path);
+    if !array.is_syncing() {
+        if histories.remove(&array.path).is_some() {
+            write_speed_histories(&path, &histories);
+        }
+        return None;
+    }
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or_default();
+    let history = append_speed_sample(
+        histories.get(&array.path).cloned().unwrap_or_default(),
+        now_unix,
+        array.sync_speed_kib,
+    );
+    let samples = history.len();
+    let window = history
+        .last()
+        .zip(history.first())
+        .map(|(last, first)| last.at_unix - first.at_unix)
+        .unwrap_or_default();
+    histories.insert(array.path.clone(), history.clone());
+    write_speed_histories(&path, &histories);
+    let (trend, early, late) = evaluate_sync_speed_trend(&history)?;
+    let mut evidence = vec![
+        format!("samples={samples}"),
+        format!("window_secs={window}"),
+        format!("early_avg_kib={early}"),
+        format!("late_avg_kib={late}"),
+    ];
+    if let Some(action) = &array.sync_action {
+        evidence.push(format!("sync_action={action}"));
+    }
+    if let (Some(total), Some(percent)) = (array.sync_total_sectors, array.sync_completed) {
+        evidence.push(format!("sync_completed={percent:.1}"));
+        evidence.push(format!("sync_total_sectors={total}"));
+    }
+    Some(Diagnostic {
+        array: array.path.clone(),
+        severity: if trend == SyncSpeedTrend::Decelerating {
+            Severity::Warning
+        } else {
+            Severity::Info
+        },
+        code: "SYNC_SPEED_TREND".into(),
+        message: match trend {
+            SyncSpeedTrend::Decelerating => format!(
+                "同步速率趋势为减速：前半段均值 {early} KiB/s，后半段 {late} KiB/s（{samples} 个样本/{window}s）。"
+            ),
+            other => format!(
+                "同步速率趋势为{}：前半段均值 {early} KiB/s，后半段 {late} KiB/s（{samples} 个样本/{window}s）。",
+                other.label()
+            ),
+        },
+        evidence,
+        recommendations: if trend == SyncSpeedTrend::Decelerating {
+            vec![
+                "用 `raidman health` 比对成员盘，先排除慢盘或 SMART 退化。".into(),
+                "确认同步时段是否有并发备份/校验任务抢占带宽。".into(),
+            ]
+        } else {
+            vec!["无需干预，保持到同步结束再复查。".into()]
+        },
+    })
 }
 
 // 停滞诊断：进度冻结说明可能存在 I/O 饥饿、慢盘或内核问题，需要人工介入。
@@ -1513,6 +1711,104 @@ mod tests {
         // 文件损坏时退回空表，不能让可观测性增强变成新的错误源。
         std::fs::write(&path, b"not-json").expect("写入损坏内容");
         assert!(read_sync_records(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn sync_speed_trend_needs_samples_and_window() {
+        let samples = |speeds: &[u64], step: i64| -> Vec<SyncSpeedSample> {
+            speeds
+                .iter()
+                .enumerate()
+                .map(|(index, speed)| SyncSpeedSample {
+                    at_unix: 1_700_000_000 + index as i64 * step,
+                    speed_kib: *speed,
+                })
+                .collect()
+        };
+        // 不足 3 个样本不下结论
+        assert!(evaluate_sync_speed_trend(&samples(&[4000, 1000], 120)).is_none());
+        // 有 3 个样本但跨度不足 60s：还处在刚起步的爬坡阶段，不算趋势
+        assert!(evaluate_sync_speed_trend(&samples(&[4000, 2000, 1000], 20)).is_none());
+        assert!(evaluate_sync_speed_trend(&[]).is_none());
+    }
+
+    #[test]
+    fn sync_speed_trend_separates_deceleration_from_normal_jitter() {
+        let build = |speeds: &[u64]| -> Vec<SyncSpeedSample> {
+            speeds
+                .iter()
+                .enumerate()
+                .map(|(index, speed)| SyncSpeedSample {
+                    at_unix: 1_700_000_000 + index as i64 * 60,
+                    speed_kib: *speed,
+                })
+                .collect()
+        };
+        // 前半均值 4000、后半 1000：减速（早期信号，比 SYNC_STALLED 的 15 分钟阈值有用得多）
+        let (trend, early, late) =
+            evaluate_sync_speed_trend(&build(&[4000, 4000, 1000, 1000])).expect("应能判定");
+        assert_eq!(trend, SyncSpeedTrend::Decelerating);
+        assert_eq!((early, late), (4000, 1000));
+        // ±20% 抖动仍算平稳，不能把正常波动报成问题
+        assert_eq!(
+            evaluate_sync_speed_trend(&build(&[4000, 3600, 3400, 3800])).map(|(trend, _, _)| trend),
+            Some(SyncSpeedTrend::Steady)
+        );
+        // 爬坡阶段（刚开始同步速度递增）算加速，不是告警
+        assert_eq!(
+            evaluate_sync_speed_trend(&build(&[1000, 1200, 4000, 5000])).map(|(trend, _, _)| trend),
+            Some(SyncSpeedTrend::Accelerating)
+        );
+    }
+
+    #[test]
+    fn speed_samples_replace_same_second_and_stay_capped() {
+        let base = 1_700_000_000;
+        // 同一秒重复观测（CLI 与常驻 monitor 并发）覆盖而不是累加
+        let history = append_speed_sample(Vec::new(), base, Some(4000));
+        let history = append_speed_sample(history, base, Some(3000));
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].speed_kib, 3000);
+        // 内核尚未报出速度时只回读历史，不写伪样本
+        let history = append_speed_sample(history, base + 60, None);
+        assert_eq!(history.len(), 1);
+        // 旧样本在前，超出上限时淘汰最早的
+        let mut history = Vec::new();
+        for index in 0..(SYNC_SPEED_MAX_SAMPLES as i64 + 5) {
+            history = append_speed_sample(history, base + index * 60, Some(1000));
+        }
+        assert_eq!(history.len(), SYNC_SPEED_MAX_SAMPLES);
+        assert_eq!(history.first().expect("非空").at_unix, base + 5 * 60);
+    }
+
+    #[test]
+    fn speed_history_round_trips_and_prunes() {
+        let directory = std::env::temp_dir().join(format!("raidman-speed-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("创建测试目录");
+        let path = directory.join("sync-speed.json");
+        let samples = vec![SyncSpeedSample {
+            at_unix: 1_700_000_000,
+            speed_kib: 4000,
+        }];
+        write_speed_histories(
+            &path,
+            &BTreeMap::from([
+                ("/dev/md0".to_string(), samples.clone()),
+                ("/dev/md9".to_string(), samples.clone()),
+            ]),
+        );
+        let syncing = BTreeSet::from(["/dev/md0".to_string()]);
+        assert_eq!(prune_speed_histories_at(&path, &syncing), 1);
+        let left = read_speed_histories(&path);
+        assert_eq!(
+            left.keys().cloned().collect::<Vec<_>>(),
+            vec!["/dev/md0".to_string()]
+        );
+        assert_eq!(left["/dev/md0"], samples);
+        // 文件损坏时退回空表，不能把可观测性增强变成新的错误源
+        std::fs::write(&path, b"not-json").expect("写入损坏内容");
+        assert!(read_speed_histories(&path).is_empty());
         let _ = std::fs::remove_dir_all(&directory);
     }
 

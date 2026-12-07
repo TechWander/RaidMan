@@ -30,6 +30,8 @@ log "构建 release 二进制"
 cargo build --workspace --release
 log "检查原生兼容 CLI 契约"
 "$ROOT/scripts/cli-compat.sh"
+log "检查高级 CLI 的错误修复建议契约"
+"$ROOT/scripts/cli-hints.sh"
 log "运行认证、RAID、分区、恢复与迁移 API 端到端测试"
 "$ROOT/scripts/e2e-api.sh"
 

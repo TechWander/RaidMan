@@ -230,7 +230,9 @@ impl SimulationBackend {
                     sync_completed: Some(100.0),
                     ..Default::default()
                 });
-                CommandOutput::success(format!("raidman-mdadm: array {array} started.\n"))
+                // 句子取自上游 Create.c:1313 的 pr_info("array %s started.\n")，行首因此
+                // 用编译期常量 Name="mdadm"（mdadm.c:41）；只有候选自造的句子才打 raidman-mdadm: 。
+                CommandOutput::success(format!("mdadm: array {array} started.\n"))
             }
             Some(Mode::Detail) => {
                 let array = parsed.array().unwrap_or_default();
@@ -355,7 +357,7 @@ impl SimulationBackend {
                         stderr: format!("No such md device: {array}"),
                     })?;
                 found.state = "inactive".into();
-                CommandOutput::success(format!("raidman-mdadm: stopped {array}\n"))
+                CommandOutput::success(format!("mdadm: stopped {array}\n"))
             }
             Some(Mode::Assemble) => {
                 let array = parsed.array().unwrap_or_default();
@@ -407,7 +409,7 @@ impl SimulationBackend {
                 } else {
                     CommandOutput {
                         stdout: String::new(),
-                        stderr: format!("raidman-mdadm: {array} does not appear to be active\n"),
+                        stderr: format!("mdadm: {array} does not appear to be active.\n"),
                         exit_code: 1,
                     }
                 }
@@ -534,7 +536,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output.exit_code, 0);
-        assert!(output.stdout.contains("Linux md ioctl backend"));
+        // mdadm.c:124-128 的 -V 走的是 fputs(Version, stderr)，--version 同源。
+        assert!(output.stderr.contains("Linux md ioctl backend"));
     }
 }
 

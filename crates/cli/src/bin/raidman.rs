@@ -143,6 +143,8 @@ fn main() -> ExitCode {
         return ExitCode::from(code.clamp(0, 255) as u8);
     }
     let cli = Cli::parse();
+    // 提示只给人看：--json 要机器可解析，--quiet 要纯净日志。
+    let show_hint = !cli.quiet && !cli.json;
     if let Err(error) = init_tracing() {
         eprintln!("raidman: 日志初始化失败: {error}");
         return ExitCode::FAILURE;
@@ -151,9 +153,29 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("raidman: {error:#}");
+            if show_hint {
+                if let Some(hint) = error_hint(&error) {
+                    eprintln!("raidman: 提示：{hint}");
+                }
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+/// 错误链上任意 `RaidError` 自带的建议优先；`anyhow::bail!` 的纯文案错误按子串兜底。
+/// 兼容入口 `raidman-mdadm` 不走这里，它的输出必须与上游逐字一致。
+fn error_hint(error: &anyhow::Error) -> Option<String> {
+    for cause in error.chain() {
+        if let Some(raid) = cause.downcast_ref::<raidman_core::RaidError>() {
+            if let Some(hint) = raid.hint() {
+                return Some(hint);
+            }
+        } else if let Some(hint) = raidman_core::hint_for_text(&cause.to_string()) {
+            return Some(hint.to_string());
+        }
+    }
+    None
 }
 
 use std::process::ExitCode;

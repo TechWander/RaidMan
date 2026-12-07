@@ -1,5 +1,6 @@
-# Rust build artifacts
+# Rust build artifacts (target-fat/ and friends hold throwaway profile experiments)
 target/
+target-*/
 coverage/
 
 # Frontend dependencies and build output

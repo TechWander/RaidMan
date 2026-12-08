@@ -382,7 +382,7 @@ compatibility tests deliberately set them to invalid paths to prove the point.
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --all-targets      # 257 unit tests (251 core + 6 server)
+cargo test --workspace --all-targets      # 270 unit tests (264 core + 6 server)
 cargo build --workspace --release
 
 npm --prefix web ci
@@ -396,7 +396,7 @@ npm --prefix web run build
 Individual suites:
 
 ```bash
-./scripts/cli-compat.sh                   # 177 mdadm-style contract cases
+./scripts/cli-compat.sh                   # 186 mdadm-style contract cases
 ./scripts/cli-hints.sh                    # 4 error-hint contract cases (advanced CLI only)
 SKIP_BUILD=1 ./scripts/e2e-api.sh         # 45 API checks against an isolated simulation backend
 sudo env RAIDMAN_ALLOW_DESTRUCTIVE=1 ./scripts/integration-test.sh   # real loop devices
@@ -414,19 +414,26 @@ The reference baseline is upstream `mdadm - v4.3` (Ubuntu `4.3-1ubuntu2.1`). `sc
 both implementations against the same loop devices and compares exit codes, stdout/stderr, sysfs state,
 settled superblock fields (0.90 and 1.x) and cross-implementation `--examine` results.
 
-Latest recorded full run (parity-v51, binary md5 `a19bee86…`): **551 cases, 0 failures, 0 unclassified
-format diffs** — 550 byte-for-byte identical, 1 hitting a documented known-boundary marker. The suite grew
+Latest recorded full run (parity-v56, binary md5 `7d8c3ac8…`): **575 cases, 0 failures, 0 unclassified
+format diffs** — 574 byte-for-byte identical, 1 hitting a documented known-boundary marker. The suite grew
 from 151 cases at parity-v14 by adding the bitmap chain (internal and file-based), `0.90`/`1.0`/`1.1`
 metadata, named arrays (`/dev/md/<name>` + `/run/mdadm/map`), `--dump`/`--restore`, the config-file warning
 family, the parse-time syntax gates, the create-time filesystem/partition-table checks, the whole
 `--incremental` chain (`Incremental.c:49-644`, 25+ cases) and the POLICY-line → `--udev-rules` generator
-(`policy.c:479-928`). Since then (parity-v46 → v51, 414 → 551 cases without dropping one) the suite picked
-up the POLICY `auto=` consumer gate (`incpol-*`/`scanpol-*`, 24), the checksum-agnostic superblock read side
-(`csum*`, 33), the `--force` assembly semantics (`force-*`, 28), the `--grow` gate order with the RAID1
-shortcut and linear `--add` (`grow*`, 35), the `--stop` busy cases (`stopbusy-*`, 8), the event-margin
-messages (`marg-*`, 4) and the `--add` bitmap-area copy (`addbm-*`, 3). Since parity-v40 the comparator no
+(`policy.c:479-928`). Since then (parity-v46 → v51 → v56, 414 → 551 → 575 cases without dropping one) the
+suite picked up the POLICY `auto=` consumer gate (`incpol-*`/`scanpol-*`, 24), the checksum-agnostic
+superblock read side (`csum*`, 33), the `--force` assembly semantics (`force-*`, 30), the `--grow` gate order
+with the RAID1 shortcut and linear `--add` (`grow*`, 61 — family sizes here count the `.state`/`.super`
+snapshot rows of each scenario, so they are not additive), the `--stop` busy cases (`stopbusy-*`, 8), the
+event-margin messages (`marg-*`, 4), the `--add` bitmap-area copy (`addbm-*`, 3) and the crafted
+in-flight-reshape family (`res-*`/`incres-*`, 24 — the whole v51 → v56 delta: the `Grow_restart()` backup
+scan, the `Need a backup file` gate, both `--update=revert-reshape` branches and the `--incremental`
+refusal). Since parity-v40 the comparator no
 longer folds the bare program name at the start of a line, so the compile-time `Name[] = "mdadm"` prefix
 (`mdadm.c:41`) is compared literally; the `PARITY-FORMAT` bucket also stopped passing unregistered cases.
+Cases whose immediate sysfs member snapshot can catch the kernel's asynchronous `blocked` window
+(`inspect-fail`, `manage-fail`, `quiet-manage-fail`) are judged on a snapshot taken after `sync_action`
+returns to `idle`; the immediate one is kept as diagnostics only.
 The exhaustive per-mode and per-option matrix, the marker definitions and the verification logs are
 maintained in [README.zh-CN.md](README.zh-CN.md#已知边界与-mdadm-兼容矩阵) and
 [docs/feature-audit.md](docs/feature-audit.md).
@@ -435,43 +442,43 @@ Known boundary markers accepted by the parity script:
 
 | Marker | Meaning |
 |---|---|
-| `PARITY-GROW-SHRINK` | shrinking `raid-devices` (RAID6→RAID5) is out of scope — hit by the `grow-shrink` case (the only known-boundary case in parity-v51) |
+| `PARITY-GROW-SHRINK` | shrinking `raid-devices` (RAID6→RAID5) is out of scope — hit by the `grow-shrink` case (the only known-boundary case in parity-v56) |
 | `PARITY-KERNEL-RESHAPE-LEAK` | name used in the stress/perf records for a kernel md/raid5 reshape deadlock that upstream mdadm reproduces identically; not an implementation difference and not scored per case |
-| `PARITY-UPSTREAM-BUG` | registered for `query-inactive`, but no parity-v51 case hits it: with the current harness reset the node is gone after `--stop`, so both sides print `cannot open /dev/md124: No such file or directory` and the case is byte-identical. The upstream crash it documents is real and still not replicated — on a node that exists while the array has no level, upstream `--query` reaches `map_num_s()` with `UnSet` and dies on `assert(ret)` at `maps.c:213` (exit 134, seen in parity-v41), whereas the candidate prints `does not appear to be active.` and exits 1 |
-| `PARITY-FORMAT`, `PARITY-MISC`, `PARITY-TEST-EXTENSION` | still classified by the script, but no parity-v51 case hits them: help and prompt text is transcribed verbatim (`crates/core/src/help.rs`), the `--misc` family and the `--test` exit codes match upstream. Unregistered format diffs now fail the run instead of being silently accepted |
+| `PARITY-UPSTREAM-BUG` | registered for `query-inactive`, but no parity-v56 case hits it: with the current harness reset the node is gone after `--stop`, so both sides print `cannot open /dev/md124: No such file or directory` and the case is byte-identical. The upstream crash it documents is real and still not replicated — on a node that exists while the array has no level, upstream `--query` reaches `map_num_s()` with `UnSet` and dies on `assert(ret)` at `maps.c:213` (exit 134, seen in parity-v41), whereas the candidate prints `does not appear to be active.` and exits 1 |
+| `PARITY-FORMAT`, `PARITY-MISC`, `PARITY-TEST-EXTENSION` | still classified by the script, but no parity-v56 case hits them: help and prompt text is transcribed verbatim (`crates/core/src/help.rs`), the `--misc` family and the `--test` exit codes match upstream. Unregistered format diffs now fail the run instead of being silently accepted |
 
 ### End-to-end performance against upstream
 
 Same VM, same loop devices, warm cache, alternating A/B, **15 rounds** per scenario, median of wall clock.
-The delivery baseline below (`/tmp/raidman-mdadm` md5 `a19bee86…`) is the same pair of binaries used for
-the full parity run (parity-v51 = 551 cases / 550 byte-identical / 1 known boundary / **0 fail**) and for
-`scripts/test-all.sh`; all 300 samples (10 scenarios × 15 rounds × 2 sides) are in `.state/bench-v22.csv`
+The delivery baseline below (`/tmp/raidman-mdadm` md5 `7d8c3ac8…`) is the same pair of binaries used for
+the full parity run (parity-v56 = 575 cases / 574 byte-identical / 1 known boundary / **0 fail**) and for
+`scripts/test-all.sh`; all 300 samples (10 scenarios × 15 rounds × 2 sides) are in `.state/bench-v23.csv`
 with nothing dropped (`rc != 0`: 0 samples):
 
 | scenario | candidate / upstream median | ratio | note |
 |---|---|---|---|
 | `--detail` | 0.27 s / 0.49 s | **0.55** | per-op 4.9 ms → 2.7 ms; candidate slower in 0 of 15 rounds, sample ranges disjoint |
 | `--monitor --oneshot` | 0.13 s / 0.20 s | **0.65** | per-op 4.0 ms → 2.6 ms; also 0/15 slower and disjoint |
-| `--zero-superblock` | 0.03 s / 0.04 s | 0.75 | paired median −0.01 s |
-| `--create` RAID1 | 0.04 s / 0.04 s | 1.00 | at the 10 ms timer resolution |
-| `--create` RAID5 (4 disks) | 0.05 s / 0.05 s | 1.00 | |
-| reshape total (`--grow` + `--wait`) | 3.22 s / 3.08 s | 1.05 | both sides get hit by the kernel reshape long tail (upstream max 17.52 s, candidate max 30.13 s); paired median +0.12 s |
-| `--examine` | 0.92 s / 0.87 s | 1.06 | the only scenario with a consistent direction (11/15 rounds slower, per-op 8.7 ms → 9.2 ms); §3.10 of [docs/perf-comparison.md](docs/perf-comparison.md) and §23 of [docs/feature-audit.md](docs/feature-audit.md) trace it to process start, not to the read path — the candidate issues a third fewer syscalls per `--examine` (145 vs 219) but pays ~0.6 ms more before `main()` |
-| `--assemble --scan` (3 arrays / 6 disks) | 0.14 s / 0.13 s | 1.08 | the previous **0.01 is retracted**: upstream's stable 13.9 s was `util.c:1168 wait_for()` backing off on stale `/dev/mdNNN` nodes that an older harness reset left behind, not a real cost (see item 9 of §8 in [docs/perf-comparison.md](docs/perf-comparison.md)) |
-| `--grow` return of the caller | 0.13 s / 0.09 s | 1.44 | paired median only +0.01 s; one candidate round took 0.77 s, ranges overlap (0.06–0.18 vs 0.09–0.77) |
-| `--stop` | 0.03 s / 0.02 s | 1.50 | below the timer resolution (two quanta) |
+| `--zero-superblock` | 0.03 s / 0.03 s | 1.00 | v22's 0.75 was one timer quantum (upstream median 0.04 → 0.03) |
+| `--create` RAID1 | 0.03 s / 0.03 s | 1.00 | at the 10 ms timer resolution |
+| `--create` RAID5 (4 disks) | 0.06 s / 0.06 s | 1.00 | |
+| `--stop` | 0.02 s / 0.02 s | 1.00 | v22's 1.50 was quantum noise: candidate slower in only 2 of 15 rounds |
+| reshape total (`--grow` + `--wait`) | 3.40 s / 3.21 s | 1.06 | both sides get hit by the kernel reshape long tail (upstream max 31.31 s, candidate max 37.81 s); paired median +0.14 s, 9/15 |
+| `--examine` | 0.94 s / 0.89 s | 1.06 | the only scenario with a consistent direction (14/15 rounds slower, per-op 8.9 ms → 9.4 ms); §3.11 of [docs/perf-comparison.md](docs/perf-comparison.md) and §23 of [docs/feature-audit.md](docs/feature-audit.md) trace it to process start, not to the read path — the candidate issues a third fewer syscalls per `--examine` (145 vs 219) but pays ~0.6 ms more before `main()`, and the gap repeats across two artifacts that never touched the read path |
+| `--assemble --scan` (3 arrays / 6 disks) | 0.15 s / 0.14 s | 1.07 | the previous **0.01 is retracted**: upstream's stable 13.9 s was `util.c:1168 wait_for()` backing off on stale `/dev/mdNNN` nodes that an older harness reset left behind, not a real cost (see item 9 of §8 in [docs/perf-comparison.md](docs/perf-comparison.md)) |
+| `--grow` return of the caller | 0.11 s / 0.08 s | 1.38 | paired median +0.03 s with overlapping ranges (0.06–0.11 vs 0.08–0.15); v22's 1.44 hinged on one 0.77 s candidate round |
 
 Only `--detail` and `--monitor` are reported as a real advantage; for the remaining scenarios the paired
-round difference is within ±0.02 s and both sample ranges overlap, so their median ratios (1.05–1.50) are
+round difference is within ±0.03 s and both sample ranges overlap, so their median ratios (1.00–1.38) are
 read as the same tier — `--examine` is the exception that was measured down to the syscall level rather
-than explained away. Peak RSS: 4124–4848 kB for the candidate, 3216–3632 kB for upstream.
+than explained away. Peak RSS: 4152–4836 kB for the candidate, 3276–3632 kB for upstream.
 
 Five landed optimizations — adaptive `wait_for_idle` stepping, an idle fast path for
 `--wait`/`--wait-clean`, `ensure_quiescent()` in place of a fixed 50 ms settle window, an early exit
 in the kernel member slot scan (1025 ioctls → 5 per reshape), and passing the upstream LCM value
 instead of the amplified critical section to the stripe cache sizing — took the reshape path from
-13.75× of upstream down to the same tier (v22: 1.05 end-to-end with both sides showing the kernel long
-tail, 1.44 for the caller return whose paired median is only +0.01 s). Three further
+13.75× of upstream down to the same tier (v23: 1.06 end-to-end with both sides showing the kernel long
+tail, 1.38 for the caller return whose paired median is only +0.03 s). Three further
 changes were **rejected by measurement**: lowering the
 required stripe cache (faster only because the kernel then refused the reshape with `ENOSPC`,
 caught by parity), the assumption that upstream's resident monitor warms sysfs for `--grow`
@@ -505,6 +512,13 @@ report, error hints, sync-speed trend) is in [docs/feature-audit.md](docs/featur
   (RAID6→RAID5) is refused — it is the one remaining parity boundary marker. Same-level online growth of
   RAID0, RAID1 and RAID10 is refused; RAID0/linear `--size` changes and RAID0 `--size=max` are refused.
   Whether a takeover actually works depends on your kernel; unverified combinations must not be tried on production data.
+  The *decision chain* of an in-flight reshape is reproduced command for command: the `Grow_restart()`
+  tail-of-disk backup scan (`Grow.c:4683-4825`), the `Need a backup file to complete reshape of this array.`
+  refusal of `start_array()` (`Assemble.c:1186-1196`), both `--update=revert-reshape` branches
+  (`super1.c:1496-1578`, including the unsigned `delta_disks` comparison) and the `--incremental` refusal
+  (`Incremental.c:518-556`); only the data-moving `Grow_continue()` itself is not ported, so RAIDman resumes
+  from its own checkpoint file instead of upstream's inherited fds (§24 of
+  [docs/feature-audit.md](docs/feature-audit.md)).
 - **`--assemble --force`** permits assembling from members with mismatched event counts; that is a degraded
   assembly, not a data repair, and does not guarantee an automatic full rebuild.
 - **Disk health** has no built-in SMART stack: SMART metrics come from the system `smartctl`. Without it, only
@@ -518,14 +532,15 @@ report, error hints, sync-speed trend) is in [docs/feature-audit.md](docs/featur
   `move_spare()`): a degraded array with no spare of its own pulls the first spare out of a same-group array
   and reports `MoveSpare`. `--oneshot`/`--no-sharing` switch sharing off exactly as upstream does
   (`mdadm.c:869-882`), and an `ARRAY` line still needs an identity keyword to be kept at all
-  (`config.c:634-638`). What is missing is `devid_policy()`: domains contributed by `POLICY` lines are not
-  consulted, so a host that relies on udev/POLICY domains can see upstream refuse a migration that
-  RAIDman performs.
-- **Not implemented**: external metadata containers (IMSM/DDF) and `--detail-platform`, the policy-lookup
-  side of `POLICY` lines (`disk_policy()`/`devid_policy()`, `policy.c:192-441` — the rules are parsed and
-  emitted by `--udev-rules`, but create/assemble/incremental/monitor do not consult them yet), reshape
-  continuation for `--freeze-reshape`/`--invalid-backup` (accepted at parse time, not dispatched),
-  `--update=revert-reshape` and `--update=nodes`, udev event integration (`Monitor.c:364`
+  (`config.c:634-638`). What is missing is the *domain* half of `devid_policy()`: `POLICY` domains
+  (`pol_domain` → `domain_test()` at `Monitor.c:1089-1094`) are not consulted, so a host that relies on
+  udev/POLICY domains can see upstream refuse a migration that RAIDman performs.
+- **Not implemented**: external metadata containers (IMSM/DDF) and `--detail-platform`, the `domain=` and
+  `action=` keys of `POLICY` lines (`domain_test()`/`policy_action_allows()`, `policy.c:192-441` — the rules
+  are parsed, emitted by `--udev-rules` and their `auto=` value *is* consulted by
+  create/assemble/incremental, but domains and action thresholds still gate nothing), upstream's
+  fd-inherited `Grow_continue()` resume (`--grow --continue` works from RAIDman's own checkpoint),
+  `--update=nodes`/`--home-cluster`, udev event integration (`Monitor.c:364`
   `udev_wait_for_events()`), `--write-journal`/`--add-journal`,
   `--consistency-policy` on create, `--write-zeroes`, `--sparc2.2`, and the auxiliary programs (`raid6check`,
   `test_restripe`, `swap_super`, `probe_roms`). `--slot` and `--member` are **not mdadm 4.3 options** — upstream

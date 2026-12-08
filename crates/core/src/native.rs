@@ -7916,6 +7916,9 @@ fn native_assemble_update(value: &str) -> Option<AssembleUpdate> {
         "layout-original" => AssembleUpdate::LayoutOriginal,
         "layout-alternate" => AssembleUpdate::LayoutAlternate,
         "layout-unspecified" => AssembleUpdate::LayoutUnspecified,
+        // super1.c:1497-1578。带 --invalid-backup 时 Assemble.c:700-705 换成
+        // UOPT_SPEC_REVERT_RESHAPE_NOBACKUP，由 update_member_super1 挑那一支。
+        "revert-reshape" => AssembleUpdate::RevertReshape,
         _ => return None,
     })
 }
@@ -7954,6 +7957,9 @@ struct AssembleUpdateEnv<'a> {
     md_minor: i32,
     /// c->verbose，只影响 update_super0 的两句播报
     verbose: i32,
+    /// c->invalid_backup（mdadm.c:2214 OptionInvalidBackup）：Assemble.c:700-705 只有
+    /// 它在场时才把 revert-reshape 换成 NOBACKUP 变体。
+    invalid_backup: bool,
     notes: Vec<String>,
 }
 
@@ -8029,6 +8035,7 @@ fn apply_assemble_update(
         ident_name: command.option("--name").unwrap_or_default(),
         md_minor,
         verbose: verbosity(command),
+        invalid_backup: command.is_flag("--invalid-backup"),
         notes: Vec::new(),
     };
     let mut bitmap_done = false;
@@ -8141,7 +8148,7 @@ fn cannot_reread_metadata(devname: &str) -> String {
 fn byteorder_chosen_drive(members: &[AssemblyMember]) -> Option<&AssemblyMember> {
     let raid_disks = members
         .first()
-        .map_or(0, |member| member.superblock.raid_disks);
+        .map_or(0, |member| member.superblock.assembly_raid_disks());
     members.get(assembly_order(members, raid_disks).chosen?)
 }
 
@@ -8574,13 +8581,22 @@ fn update_member_super1(
     let kind = if byteorder {
         None
     } else {
-        native_assemble_update(env.value)
+        native_assemble_update(env.value).map(|kind| {
+            // Assemble.c:700-705：只有 --update=revert-reshape 会因 --invalid-backup
+            // 换成 super1.c:1496 的 UOPT_SPEC_REVERT_RESHAPE_NOBACKUP。
+            if kind == AssembleUpdate::RevertReshape && env.invalid_backup {
+                AssembleUpdate::RevertReshapeNoBackup
+            } else {
+                kind
+            }
+        })
     };
     if !byteorder {
-        // 上游有分支、候选还没接的取值：revert-reshape 的那套 --backup-file 备份与
-        // reshape 状态机（super1.c:1502-1594），以及 cluster 专用的 nodes/home-cluster。
+        // 上游有分支、候选还没接的取值：cluster 专用的 nodes/home-cluster，以及
+        // revert-reshape 真要靠备份文件搬数据时（Grow.c:4791-4950），那一支在
+        // reshape_restore_check 里报缺口。
         match env.value {
-            "revert-reshape" | "nodes" => return MemberUpdate::Gap,
+            "nodes" => return MemberUpdate::Gap,
             "home-cluster" => {
                 // write_bitmap1 的 NameUpdate 只往缓冲区里新 cluster_name，真正会碰磁盘
                 // 的是 super1.c:2765-2768：locate_bitmap1 对没有内部位图的盘返 -1 →
@@ -9032,6 +9048,492 @@ fn capture_assemble(command: &MdCommand, scope: &mut AssemblyScope) -> (i32, Str
             (code, String::new(), text)
         }
     }
+}
+
+/// super1.c:1125-1138 的 `info->reshape_active` 折法：特征位开着记 1，
+/// NEW_OFFSET 且 new_offset 非 0 再并上 RESHAPE_NO_BACKUP（上游认为这一种不用备份）。
+fn superblock_reshape_active(superblock: &Superblock) -> u32 {
+    if superblock.feature_map & FEATURE_RESHAPE_ACTIVE == 0 {
+        return 0;
+    }
+    let mut flags = 1;
+    if superblock.feature_map & FEATURE_NEW_OFFSET != 0 && superblock.new_offset != 0 {
+        flags |= RESHAPE_NO_BACKUP;
+    }
+    flags
+}
+
+/// 上游 Grow.c:5216-5234 的 make_backup()/locate_backup()：按 devnm 在 /run/mdadm 下找
+/// 登记的备份，stat 得到普通文件才算找到（软链要跟随，断链不算）。
+fn locate_backup(name: &str) -> Option<PathBuf> {
+    let path = backup_link_path(name);
+    fs::metadata(path.as_path())
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|_| path)
+}
+
+/// Assemble.c:1846-1894（还原 critical section）与 1186-1196（备份文件门）看的都是
+/// chosen_drive 那份超级块（Assemble.c:1744-1763 改写后重读）。getinfo_super1 先 memset
+/// 再只在 RESHAPE_ACTIVE 分支里填 reshape 几个字段（super1.c:981/1125-1136），所以这里
+/// 同样只在位开着时才承认 delta_disks/new_*，并把缩容途中的 raid_disks 抬回当前值。
+struct ReshapeContent {
+    active: u32,
+    delta_disks: i32,
+    level: i32,
+    new_level: i32,
+    raid_disks: i32,
+    progress: u64,
+    chunk_sectors: u64,
+    new_chunk_sectors: u64,
+    /// super1.c:992 `info->array.utime = __le64_to_cpu(sb->utime)` 落进
+    /// mdu_array_info_t 的 __u32，是截断值；Grow.c:4772 的时间戳门比的就是它。
+    utime: u32,
+    /// super1.c:1032 `memcpy(info->uuid, sb->set_uuid, 16)`，Grow.c:4757 拿它对
+    /// bsb.set_uuid。
+    uuid: [u8; 16],
+}
+
+impl ReshapeContent {
+    fn from(superblock: &Superblock) -> Self {
+        let active = superblock_reshape_active(superblock);
+        let delta_disks = if active != 0 {
+            superblock.delta_disks
+        } else {
+            0
+        };
+        let mut raid_disks = superblock.raid_disks as i32;
+        if delta_disks < 0 {
+            raid_disks -= delta_disks;
+        }
+        Self {
+            active,
+            delta_disks,
+            level: superblock.level,
+            new_level: if active != 0 { superblock.new_level } else { 0 },
+            raid_disks,
+            progress: superblock.reshape_position,
+            chunk_sectors: u64::from(superblock.chunksize),
+            new_chunk_sectors: u64::from(superblock.new_chunk),
+            utime: superblock.utime as u32,
+            uuid: superblock.array_uuid,
+        }
+    }
+
+    /// Grow.c:4946-4980：一条备份都没找到时的判定。缩容（delta<0）的 critical section
+    /// 在末尾，reshape_progress 还没到 first_block 就不用还原（Grow.c:4961）；扩容
+    /// （delta>0）的在开头，越过 last_block 才算完（Grow.c:4977）；delta==0（只换
+    /// layout/chunk）两个分支都不进，一律还得还原。
+    fn needs_backup(&self) -> bool {
+        let odata = (self.raid_disks - self.delta_disks - 1 - i32::from(self.level == 6)).max(1);
+        let ndata = (self.raid_disks - 1 - i32::from(self.new_level == 6)).max(1);
+        let new_chunk = self.new_chunk_sectors.max(1);
+        let old_chunk = self.chunk_sectors.max(1);
+        if self.delta_disks < 0 {
+            // Grow.c:4946-4963：按旧布局逐 stripe 推第一个新布局 stripe 越界的位置。
+            let mut nstripe = 0u64;
+            let mut ostripe = 0u64;
+            let mut first_block = 0u64;
+            while ostripe >= nstripe {
+                ostripe += old_chunk;
+                first_block = ostripe.saturating_mul(odata as u64);
+                nstripe = first_block / ndata as u64 / new_chunk * new_chunk;
+            }
+            return self.progress < first_block;
+        }
+        if self.delta_disks == 0 {
+            return true;
+        }
+        // Grow.c:4964-4978：反过来按新布局推最后一个 critical block。
+        let mut nstripe = 0u64;
+        let mut ostripe = 0u64;
+        let mut last_block = 0u64;
+        while nstripe >= ostripe {
+            nstripe += new_chunk;
+            last_block = nstripe.saturating_mul(ndata as u64);
+            ostripe = last_block / odata as u64 / old_chunk * old_chunk;
+        }
+        self.progress < last_block
+    }
+}
+
+/// lib.c:503-511 check_env()：getenv 有值且 `atoi(val) == 1` 才算开，所以
+/// `MDADM_GROW_ALLOW_OLD=yes` 在 upstream 里不算。
+fn check_env(name: &str) -> bool {
+    std::env::var_os(name)
+        .map(|value| atoi_prefix(&value.to_string_lossy()) == 1)
+        .unwrap_or(false)
+}
+
+/// mdadm.h:268-273 time_after(a,b)：两个 unsigned int 先相减再按 (int) 判符号，
+/// 32 位回绕也算数；time_before(a,b) 就是 time_after(b,a)。
+fn time_after(a: u32, b: u32) -> bool {
+    (b.wrapping_sub(a) as i32) < 0
+}
+
+fn time_before(a: u32, b: u32) -> bool {
+    time_after(b, a)
+}
+
+/// Grow.c:733-748 的 `struct mdp_backup_super`（aligned(512)，静态实例 bsb/bsb2）：
+/// magic[16]@0、set_uuid[16]@16、mtime@32、devstart@40、arraystart@48、length@56、
+/// sb_csum@64、pad1@68、devstart2@72、arraystart2@80、length2@88、sb_csum2@96、pad@100。
+/// 尾部 412 字节不参与任何比较，所以只留要比的字段加上原始 512 字节（次副本 memcmp 要）。
+const BACKUP_SUPER_SIZE: usize = 512;
+/// Grow.c:4841-4844 的 bsbsize：v1 只比到 offsetof(pad1)=68，v2 比到 offsetof(pad)=100。
+const BACKUP_PRIMARY_SIZE: usize = 68;
+const BACKUP_SECONDARY_SIZE: usize = 100;
+
+struct BackupSuper {
+    magic: [u8; 16],
+    set_uuid: [u8; 16],
+    mtime: u64,
+    devstart: u64,
+    arraystart: u64,
+    length: u64,
+    sb_csum: u32,
+    arraystart2: u64,
+    length2: u64,
+    sb_csum2: u32,
+    raw: [u8; BACKUP_SUPER_SIZE],
+}
+
+impl BackupSuper {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != BACKUP_SUPER_SIZE {
+            return None;
+        }
+        let word = |base: usize| u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap());
+        let quad = |base: usize| u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap());
+        let mut raw = [0u8; BACKUP_SUPER_SIZE];
+        raw.copy_from_slice(bytes);
+        let mut magic = [0u8; 16];
+        magic.copy_from_slice(&raw[0..16]);
+        let mut set_uuid = [0u8; 16];
+        set_uuid.copy_from_slice(&raw[16..32]);
+        Some(Self {
+            magic,
+            set_uuid,
+            mtime: quad(32),
+            devstart: quad(40),
+            arraystart: quad(48),
+            length: quad(56),
+            sb_csum: word(64),
+            arraystart2: quad(80),
+            length2: quad(88),
+            sb_csum2: word(96),
+            raw,
+        })
+    }
+
+    /// magic 尾字符 '2' 即双段备份（Grow.c:4800 那一支）。
+    fn v2(&self) -> bool {
+        self.magic[15] == b'2'
+    }
+}
+
+/// Grow.c:750-757 bsb_csum()：循环体取的是 `buf[0]` 而不是 `buf[i]`（上游写侧
+/// Grow.c:4286 与读侧共用同一个函数，所以自洽）。照抄，不要顺手“修正”成逐字节。
+fn backup_super_csum(buf: &[u8], len: usize) -> u32 {
+    let first = u32::from(*buf.first().unwrap_or(&0));
+    let mut csum = 0u32;
+    for _ in 0..len {
+        csum = (csum << 3).wrapping_add(first);
+    }
+    csum
+}
+
+/// Grow.c:4737-4845：从 `base` 处读一份 backup_super_block，依次过读满 512、magic、
+/// 两份校验和、set_uuid、mtime、nonew、次副本六道门。返 true 代表备份可用，上游接下来
+/// 会 printf(“mdadm: restoring critical section”) 到 stdout 再搬 stripe；候选不搬数据，
+/// 由调用方报缺口。返 false 代表这一台被门挡下，notes 里已带上游那句播报（大多受
+/// verbose 控制，mtime 那两句不受）。
+fn backup_super_usable(
+    file: &File,
+    base: u64,
+    devname: &str,
+    reshape: &ReshapeContent,
+    verbose: bool,
+    notes: &mut String,
+) -> bool {
+    let gated = |notes: &mut String, text: String| {
+        if verbose {
+            notes.push_str(&text);
+        }
+    };
+    let bytes = match aligned_read(file, base, BACKUP_SUPER_SIZE) {
+        Ok(bytes) if bytes.len() == BACKUP_SUPER_SIZE => bytes,
+        _ => {
+            // Grow.c:4737-4741：读不满 512 字节（含越界 EOF 短读）只这一句。
+            gated(notes, format!("mdadm: Cannot read from {devname}\n"));
+            return false;
+        }
+    };
+    let Some(bsb) = BackupSuper::parse(&bytes) else {
+        gated(notes, format!("mdadm: Cannot read from {devname}\n"));
+        return false;
+    };
+    if !bsb.magic.starts_with(b"md_backup_data-1") && !bsb.magic.starts_with(b"md_backup_data-2") {
+        gated(notes, format!("mdadm: No backup metadata on {devname}\n"));
+        return false;
+    }
+    // 两份校验和都是“magic 起头到该字段之前”的字节，v2 还要再单独验一次 csum2。
+    if bsb.sb_csum != backup_super_csum(&bsb.raw, 64) {
+        gated(
+            notes,
+            format!("mdadm: Bad backup-metadata checksum on {devname}\n"),
+        );
+        return false;
+    }
+    if bsb.v2() && bsb.sb_csum2 != backup_super_csum(&bsb.raw, 96) {
+        gated(
+            notes,
+            format!("mdadm: Bad backup-metadata checksum2 on {devname}\n"),
+        );
+        return false;
+    }
+    if bsb.set_uuid != reshape.uuid {
+        gated(
+            notes,
+            format!("mdadm: Wrong uuid on backup-metadata on {devname}\n"),
+        );
+        return false;
+    }
+    // Grow.c:4766-4782：mtime 与阵列 utime 按理同时刷新，上游给了 2 小时/10 分钟的
+    // 宽松区间；越界时这两句 pr_err 不看 verbose，%lu 打的仍是未截断的 64 位 mtime。
+    let mtime = bsb.mtime as u32;
+    if time_after(reshape.utime, mtime.wrapping_add(2 * 60 * 60))
+        || time_before(reshape.utime, mtime.wrapping_sub(10 * 60))
+    {
+        if check_env("MDADM_GROW_ALLOW_OLD") {
+            notes.push_str(&format!(
+                "mdadm: accepting backup with timestamp {} for array with timestamp {}\n",
+                bsb.mtime, reshape.utime
+            ));
+        } else {
+            notes.push_str(&format!(
+                "mdadm: too-old timestamp on backup-metadata on {devname}\n"
+            ));
+            notes.push_str(
+                "mdadm: If you think it is should be safe, try 'export MDADM_GROW_ALLOW_OLD=1'\n",
+            );
+            return false;
+        }
+    }
+    // Grow.c:4784-4822：备份里的段落没盖住当前 reshape_progress 就是“用不上”，
+    // 缩容时 progress 递减、扩容时递增，比较方向相反。length 全 0 是静默 continue。
+    let progress = reshape.progress;
+    let stale = if bsb.v2() {
+        if bsb.length == 0 && bsb.length2 == 0 {
+            return false;
+        }
+        if reshape.delta_disks >= 0 {
+            bsb.arraystart.saturating_add(bsb.length) < progress
+                && bsb.arraystart2.saturating_add(bsb.length2) < progress
+        } else {
+            bsb.arraystart >= progress && bsb.arraystart2 >= progress
+        }
+    } else {
+        if bsb.length == 0 {
+            return false;
+        }
+        if reshape.delta_disks >= 0 {
+            bsb.arraystart.saturating_add(bsb.length) < progress
+        } else {
+            bsb.arraystart >= progress
+        }
+    };
+    if stale {
+        gated(
+            notes,
+            format!("mdadm: backup-metadata found on {devname} but is not needed\n"),
+        );
+        return false;
+    }
+    // Grow.c:4799-4845：devstart*512 往前 4K 必须还有一份次副本，头 bsbsize 字节与
+    // 主副本一致；两次 lseek 任一失败都算 second_fail。
+    let second_fail = |notes: &mut String| {
+        gated(
+            notes,
+            format!("mdadm: Failed to verify secondary backup-metadata block on {devname}\n"),
+        );
+        false
+    };
+    let second = match i64::try_from(bsb.devstart)
+        .ok()
+        .and_then(|start| start.checked_mul(512))
+        .and_then(|offset| offset.checked_sub(4096))
+    {
+        Some(offset) if offset >= 0 => offset as u64,
+        _ => return second_fail(notes),
+    };
+    let size = if bsb.v2() {
+        BACKUP_SECONDARY_SIZE
+    } else {
+        BACKUP_PRIMARY_SIZE
+    };
+    match aligned_read(file, second, BACKUP_SUPER_SIZE) {
+        Ok(copy) if copy.len() == BACKUP_SUPER_SIZE && copy[..size] == bsb.raw[..size] => true,
+        _ => second_fail(notes),
+    }
+}
+
+/// Assemble.c:1846-1894：reshape 在途时上游先试着把 critical section 还原回去。
+/// fdlist 预打开、Grow.c:4691-4745 的逐源扫描与那道门链都已按上游落码；只有真找到可用
+/// 备份之后的那段 stripe 搬移（Grow.c:4846-4950）候选不做，那时报缺口而不是伪装成功。
+/// 返回的字符串是这一段的 pr_err 汇总，Err 对应上游那句 “Failed to restore critical
+/// section …” 后的 goto out（此时 SET_ARRAY_INFO/ADD_NEW_DISK/map_update 都还没跑，
+/// 也就不会有 Assemble.c:1917 的 STOP_ARRAY）。
+fn reshape_restore_check(
+    command: &MdCommand,
+    reshape: &ReshapeContent,
+    chosen: &str,
+    name: &str,
+    members: &[AssemblyMember],
+    order: &AssemblyOrder,
+) -> std::result::Result<String, RaidError> {
+    let mut notes = String::new();
+    if reshape.active == 0 || reshape.active & RESHAPE_NO_BACKUP != 0 {
+        return Ok(notes);
+    }
+    let verbose = verbosity(command) > 0;
+    if verbose {
+        notes.push_str(&format!(
+            "mdadm: {chosen} has an active reshape - checking if critical section needs to be restored\n"
+        ));
+    }
+    // Assemble.c:1855-1856：没给 --backup-file 就按 devnm 去 /run/mdadm 找登记链接。
+    let backup_file = command
+        .option("--backup-file")
+        .map(PathBuf::from)
+        .or_else(|| locate_backup(name));
+    // Assemble.c:1856-1871：cnt = bestcnt/2，fdlist[i] 取 best[i*2] 那台盘，命令行点名的
+    // （disposition 'I'，Assemble.c:1520）用 O_RDWR，扫出来的加 O_EXCL。开不起来就 err=1
+    // 直接 break，而 --invalid-backup 的清零在 `if (!err)` 里面（Assemble.c:1877），
+    // 救不了这一支。
+    let cnt = order.bestcnt / 2;
+    let mut fdlist: Vec<Option<(File, usize)>> = Vec::with_capacity(cnt);
+    let mut err = false;
+    for slot in 0..cnt {
+        let index = order.best.get(slot * 2).copied().flatten();
+        let Some(member) = index.and_then(|index| members.get(index)) else {
+            fdlist.push(None);
+            continue;
+        };
+        let included = command
+            .devices
+            .iter()
+            .any(|device| Path::new(device) == member.path);
+        match open_block(&member.path, !included) {
+            Ok(file) => fdlist.push(Some((file, index.unwrap_or_default()))),
+            Err(_) => {
+                notes.push_str(&format!(
+                    "mdadm: Could not open {} for write - cannot Assemble array.\n",
+                    member.path.display()
+                ));
+                err = true;
+                break;
+            }
+        }
+    }
+    if !err {
+        // Grow.c:4681-4687：old_disks 是 reshape 之前的盘数；delta<=0 时上游认定备份只
+        // 可能来自 --backup-file，把起点推到 cnt（于是 i == old_disks-1 那一格也轮不到）。
+        let old_disks = if reshape.delta_disks <= 0 {
+            cnt as i32
+        } else {
+            reshape.raid_disks - reshape.delta_disks
+        };
+        let start = (old_disks - i32::from(backup_file.is_some())).max(0) as usize;
+        for slot in start..cnt {
+            let mut found = false;
+            if slot as i32 == old_disks - 1 {
+                // Grow.c:4694-4706：这一格换成备份文件，普通 open()，bsb 在文件开头。
+                let path = backup_file.clone().unwrap_or_default();
+                match File::open(&path) {
+                    Ok(file) => {
+                        found = backup_super_usable(
+                            &file,
+                            0,
+                            &path.display().to_string(),
+                            reshape,
+                            verbose,
+                            &mut notes,
+                        );
+                    }
+                    Err(error) => notes.push_str(&format!(
+                        "mdadm: backup file {} inaccessible: {}\n",
+                        path.display(),
+                        os_error_text(&error)
+                    )),
+                }
+            } else if let Some((file, index)) = fdlist.get(slot).and_then(|entry| entry.as_ref()) {
+                // Grow.c:4708-4710：fdlist[slot] < 0（该槽位压根没盘）静默跳过。
+                let member = &members[*index];
+                // Grow.c:4711-4714：load_super 失败也静默跳过（0.90 走不到这里，
+                // super0 的 getinfo 从不置 reshape_active）。
+                let Ok(current) = Superblock::read_from_file(file, &member.path) else {
+                    continue;
+                };
+                // Grow.c:4716-4721：备盘尾部 (data_offset + component_size - 8) << 9，
+                // component_size 就是 sb->size（super1.c:998，扇区）。
+                let tail = (current.data_offset as i64)
+                    .saturating_add(current.size as i64)
+                    .checked_sub(8)
+                    .and_then(|sectors| sectors.checked_mul(512));
+                let tail = match tail {
+                    Some(offset) if offset >= 0 => offset as u64,
+                    _ => {
+                        notes.push_str(&format!("mdadm: Cannot seek on device {slot}\n"));
+                        continue;
+                    }
+                };
+                found = backup_super_usable(
+                    file,
+                    tail,
+                    &format!("device-{slot}"),
+                    reshape,
+                    verbose,
+                    &mut notes,
+                );
+            }
+            if found {
+                // 上游接着 Grow.c:4846-4875 把 stripe 写回阵列盘，候选没有这一段。
+                return Err(RaidError::Unsupported(
+                    "原生后端不搬移 reshape 的 critical section（Grow.c:4846-4950），\
+                     已找到可用的备份元数据但无法还原"
+                        .to_string(),
+                ));
+            }
+        }
+        // Grow.c:4944-4979：一条可用备份都没找到，才按新旧布局推出关键段边界，看
+        // reshape_progress 是否已经走过去。
+        if reshape.needs_backup() {
+            if verbose {
+                notes.push_str("mdadm: Failed to find backup of critical section\n");
+            }
+            err = true;
+        }
+    }
+    // Assemble.c:1876-1880：--invalid-backup 只抹 Grow_restart 的失败。
+    if err && command.is_flag("--invalid-backup") {
+        if verbose {
+            notes.push_str("mdadm: continuing without restoring backup\n");
+        }
+        err = false;
+    }
+    if err {
+        notes.push_str("mdadm: Failed to restore critical section for reshape, sorry.\n");
+        if backup_file.is_none() {
+            // cont_err 是 mdadm.h:1898 的七个空格前缀，不带 “mdadm: ”。
+            notes.push_str("       Possibly you needed to specify the --backup-file\n");
+        }
+        return Err(RaidError::Command {
+            code: 1,
+            stderr: notes,
+        });
+    }
+    Ok(notes)
 }
 
 /// 上游 `Assemble(ss, mddev, ident, devlist, c)` 的默认作用域：一次调用、一份全新的
@@ -9534,7 +10036,7 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
         }
         let raid_disks = members
             .first()
-            .map_or(0, |member| member.superblock.raid_disks);
+            .map_or(0, |member| member.superblock.assembly_raid_disks());
         let (available, rebuilding, spares, slots) =
             assembly_counts(&assembly_order(&members, raid_disks), &members, raid_disks);
         // req_cnt 是 content->array.working_disks（Assemble.c:1172），也就是超级块里
@@ -9595,16 +10097,16 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
             let chosen = plan.chosen.clone();
             // ADD_NEW_DISK 失败会按 Assemble.c:1103-1107 扣这两个计数。
             let mut available = plan.available;
-            let raid_disks = plan.raid_disks;
+            let mut raid_disks = plan.raid_disks;
             let mut spares = plan.spares;
             // RUN_ARRAY 失败文案里的 level 0 提示需要它（上游看的是 content->array.level，
             // 同样是从超级块汇总来的），下面会逐台比对 plan.members，先取出来。
-            let level = plan
+            let mut level = plan
                 .members
                 .first()
                 .map_or(-1, |member| member.superblock.level);
             // Assemble.c:1098-1102 的 RAID0 提示还要看 content->array.layout。
-            let layout = plan
+            let mut layout = plan
                 .members
                 .first()
                 .map_or(0, |member| member.superblock.layout);
@@ -9654,6 +10156,18 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                     })
                 }
             };
+            // Assemble.c:1600-1601 的 “just incase it was started but has no content”：
+            // create_mddev 一拿到 mdfd 就无条件补一次 STOP_ARRAY，返回值也不看。它的
+            // 真正作用是解掉内核给新 mddev 上的“保活”锁：固定 devnum 走
+            // md.c:846-855 mddev_alloc 时拿到 hold_active=UNTIL_IOCTL，而
+            // __mddev_put(md.c:701-705) 只要 hold_active 非 0 就不销毁未配置的 mddev；
+            // md_ioctl() 的 unlock 段（md.c:8062-8065）会把非 -EINVAL 的任意 ioctl 当作
+            // “已经有人管过这台了”，把 UNTIL_IOCTL 归零。VM g144 strace 实测：上游在
+            // 失败点之前只有 `ioctl(4, STOP_ARRAY, 0) = 0` 这一个针对 md127 的动作，
+            // 候选原来不发，于是装配失败退出后 /sys/block/md127 留着 state=clear 的
+            // 残壳（g143 S/G/B 族 8 例的唯一差异，T0 也确认裸 new_array 的壳不会自己消
+            // 失，是被 --stop 带走的）。
+            stop_array_raw(&file);
             // Assemble.c:1616 的 load_devices 就在 create_mddev(1572)/STOP_ARRAY(1601) 之后、
             // set_array_info（start_array 里的 1047）之前：--update 改写失败时上游
             // devcnt<0 → mdfd=-3 → goto out，既没 SET_BITMAP_FILE 也没 STOP_ARRAY，而此
@@ -9680,6 +10194,42 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                     );
                 }
                 messages.push(text);
+            }
+            // Assemble.c:1641/1763：load_devices 改写完成后 content->array 是从（刚刚被
+            // --update 改过的）超级块重新 getinfo_super 出来的，而 avail[]/okcnt/
+            // desired_state 三处都按新盘数算（Assemble.c:1645/1698/1784）。只有
+            // revert-reshape 会真的改到几何（super1.c:1549-1570 把 raid_disks、layout、
+            // chunk 全部换向），所以只在这一支重取。
+            if command.option("--update") == Some("revert-reshape") {
+                if let Some(head) = plan.members.first() {
+                    let reshape = ReshapeContent::from(&head.superblock);
+                    raid_disks = reshape.raid_disks as u32;
+                    level = head.superblock.level;
+                    layout = head.superblock.layout;
+                }
+                let (ok, rebuilding, spare, fresh) = assembly_counts(
+                    &assembly_order(&plan.members, raid_disks),
+                    &plan.members,
+                    raid_disks,
+                );
+                plan.raid_disks = raid_disks;
+                plan.slots = fresh.clone();
+                available = ok;
+                plan.available = ok;
+                plan.rebuilding = rebuilding;
+                spares = spare;
+                // req_cnt 也来自重读的那份超级块（Assemble.c:1641 getinfo_super → 1172
+                // 的 content->array.working_disks）：revert 把 raid_disks 改小之后，期望
+                // 在役盘数跟着变小，否则 available >= expected 永不成立（VM g143 g4：上游
+                // “started with 3 drives and 1 spare”，候选停在 “need 4 to start”）。
+                plan.expected = plan
+                    .members
+                    .iter()
+                    .map(|member| member.superblock.working_disks())
+                    .max()
+                    .unwrap_or(0);
+                plan.enough_clean = enough_slots(level, raid_disks, layout, true, &fresh);
+                plan.enough_actual = enough_slots(level, raid_disks, layout, plan.clean, &fresh);
             }
             // Assemble.c:1771-1840：start_array 之前先拿 chosen_drive 那份超级块逐槽
             // 核对成员状态，--force 会改掉盘表并重写 chosen。best[]/chosen_drive 这张表
@@ -9728,6 +10278,16 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                 spec_assemble_check(command, &plan.members, &mut order, &chosen, raid_disks);
             if !state_notes.is_empty() {
                 messages.push(state_notes);
+            }
+            // Assemble.c:1846-1894：map_update/start_array 之前先试把 reshape 的 critical
+            // section 还原回去。这里用的是 chosen_drive 那份超级块（Assemble.c:1744-1763
+            // 重读出来的 content），还原不成就是 goto out：SET_ARRAY_INFO/ADD_NEW_DISK/
+            // map_update 都还没跑，也就不会有 Assemble.c:1917 的 STOP_ARRAY。
+            let reshape = ReshapeContent::from(&plan.members[chosen_index].superblock);
+            let restore_notes =
+                reshape_restore_check(command, &reshape, &chosen, &name, &plan.members, &order)?;
+            if !restore_notes.is_empty() {
+                messages.push(restore_notes);
             }
             // Assemble.c:1047-1052：set_array_info 失败是一句 “failed to set array info
             // for %s: %s” 后直接 return 1（不是通用 ioctl 文案）。start_array 用的就是
@@ -9858,6 +10418,35 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                 || (plan.enough_actual
                     && (available + plan.rebuilding >= plan.expected || start_partial_ok));
             if start {
+                // Assemble.c:1184-1196：reshape 在途、又不是“NEW_OFFSET 不用备份”那一种，
+                // 且 delta_disks<=0（关键区在末尾、还得靠备份才能做完）时，上游先卡
+                // --backup-file：没给就是三行 pr_err 后 return 1，RUN_ARRAY 一发不出；
+                // 给了则 array_state=readonly + Grow_continue（候选不搬数据，报真实缺口）。
+                if reshape.active != 0
+                    && reshape.active & RESHAPE_NO_BACKUP == 0
+                    && reshape.delta_disks <= 0
+                {
+                    if command.option("--backup-file").is_some() {
+                        return Err(RaidError::Unsupported(
+                            "原生后端不实现 Grow_continue() 的 reshape 续做（Grow.c:3401-3520）\
+                             ，无法配合 --backup-file 装配在途阵列"
+                                .into(),
+                        ));
+                    }
+                    let mut text = format!(
+                        "mdadm: {chosen}: Need a backup file to complete reshape of this array.\n\
+                         mdadm: Please provided one with \"--backup-file=...\"\n"
+                    );
+                    if command.option("--update") == Some("revert-reshape") {
+                        text.push_str(
+                            "mdadm: (Don't specify --update=revert-reshape again, that part succeeded.)\n",
+                        );
+                    }
+                    return Err(RaidError::Command {
+                        code: 1,
+                        stderr: text,
+                    });
+                }
                 if readonly {
                     write_sysfs(&name, "array_state", "readonly")?;
                 }
@@ -10933,6 +11522,107 @@ fn slot_scan_can_stop_early(expected: usize, unmatched: bool, found: usize) -> b
     expected > 0 && !unmatched && found == expected
 }
 
+/// Detail.c:91 那次 sysfs_read(GET_VERSION|GET_DEVS|GET_ARRAY_STATE|GET_STATE) 里候选要
+/// 用的成员部分：sysfs.c:266-396 的 dev-* 枚举，以及 sysfs.c:178-183 因 GET_STATE 顺带
+/// 读到的 raid_disks。计数逐条照抄上游：`nr_disks` 在 block/dev 之前自增（sysfs.c:323），
+/// working/active/spare 只在成员真正入列之后才统计（sysfs.c:369-385）；level/layout/
+/// chunk_size 不在 Detail 请求的 options 里，上游因此保持 xcalloc 的 0——这正是
+/// Detail.c:111 `array = sra->array` 在没启动的阵列上给出 “Raid Level 用超级块、
+/// Raid Devices 整行省略” 的原因（VM parity incres-detail 实测）。
+#[derive(Default)]
+struct DetailSysfsArray {
+    raid_disks: i32,
+    nr_disks: i32,
+    working_disks: i32,
+    active_disks: i32,
+    spare_disks: i32,
+    /// sra->devs，按 readdir 顺序（Detail.c:461-466 的 disks[] 也是这个顺序）；
+    /// disk.number 由 Detail.c:465 统一置 -1，state 只可能是 FAULTY 或 SYNC。
+    members: Vec<KernelMember>,
+}
+
+fn detail_sysfs_array(name: &str) -> DetailSysfsArray {
+    detail_sysfs_array_in(&md_sysfs(name))
+}
+
+/// `md_dir` 就是 /sys/block/<devnm>/md，拆出来是为了能在单测里伪造一棵 dev-* 目录树
+/// （真机上的 sysfs 不可写）。上游属性文件的读法参考 sysfs.c:40-60 的 load_sys：
+/// 行尾换行与多余空格都会被剔掉。
+fn detail_sysfs_array_in(md_dir: &Path) -> DetailSysfsArray {
+    let Ok(entries) = fs::read_dir(md_dir) else {
+        // sysfs_init 失败（sysfs.c:100-121）时 sysfs_read 给 NULL，等价于没有成员可数。
+        return DetailSysfsArray::default();
+    };
+    let mut sra = DetailSysfsArray {
+        raid_disks: fs::read_to_string(md_dir.join("raid_disks"))
+            .ok()
+            .map(|value| value.trim().parse::<i32>().unwrap_or(0))
+            .unwrap_or(0),
+        ..DetailSysfsArray::default()
+    };
+    for entry in entries.flatten() {
+        let sys_name = entry.file_name().to_string_lossy().into_owned();
+        if !sys_name.starts_with("dev-") {
+            continue;
+        }
+        let path = md_dir.join(&sys_name);
+        // slot 读不到：block 链接也断了就是 “盘正在消失”，只跳过这一个（sysfs.c:303-317）。
+        let Some(slot) = inc_member_attr(&path, "slot") else {
+            if fs::read_link(path.join("block")).is_err() {
+                continue;
+            }
+            // 链接还在却读不到 slot 属于环境异常，上游整次 sysfs_read 作废。
+            return DetailSysfsArray::default();
+        };
+        sra.nr_disks += 1;
+        // block/dev 读不到 = 指向已热摘的盘的陈旧引用（sysfs.c:324-333，没开 GET_DEVS_ALL）。
+        let Some(text) = inc_member_attr(&path, "block/dev") else {
+            continue;
+        };
+        // sscanf("%d:%d") 一个数都没匹配上时 calloc 的 0 留着（sysfs.c:334）。
+        let (major, minor) = parse_sysfs_device_number(&text)
+            .map(|numbers| (numbers.major as i32, numbers.minor as i32))
+            .unwrap_or((0, 0));
+        // 块设备可以把自己转成 offline，这种成员不算进 devs（sysfs.c:337-345）。
+        if inc_member_attr(&path, "block/device/state")
+            .is_some_and(|state| state.starts_with("offline"))
+        {
+            continue;
+        }
+        let state = match inc_member_attr(&path, "state") {
+            Some(text) if text.contains("faulty") => DISK_FAULTY,
+            Some(text) if text.contains("in_sync") => DISK_SYNC,
+            _ => 0,
+        };
+        if state & DISK_FAULTY == 0 {
+            sra.working_disks += 1;
+            if state & DISK_SYNC != 0 {
+                sra.active_disks += 1;
+            }
+            if state == 0 {
+                sra.spare_disks += 1;
+            }
+        }
+        let device = fs::canonicalize(path.join("block"))
+            .ok()
+            .and_then(|target| target.file_name().map(|file| Path::new("/dev").join(file)))
+            .filter(|path| path.exists());
+        sra.members.push(KernelMember {
+            disk: KernelDiskInfo {
+                number: -1,
+                major,
+                minor,
+                // sysfs.c:320-321：slot 不是纯数字（"none"/"journal"…）就是 -1。
+                raid_disk: slot.parse::<i32>().unwrap_or(-1),
+                state,
+            },
+            path: device,
+            sysfs: Some(path),
+        });
+    }
+    sra
+}
+
 fn available_raid_roles(info: &ArrayInfo, members: &[KernelMember]) -> BTreeSet<i32> {
     members
         .iter()
@@ -11200,6 +11890,7 @@ fn superblock_text_version(superblock: &Superblock) -> String {
 fn format_detail_export(
     name: &str,
     info: &ArrayInfo,
+    level_text: i32,
     superblock: Option<&Superblock>,
     super0: Option<&Super0>,
     no_devices: bool,
@@ -11212,7 +11903,7 @@ fn format_detail_export(
     // Detail.c:229-237 只在 raid_disks 非 0 时输出 MD_LEVEL；0 盘的普通节点两个键
     // 都不打，只有 external 容器补上 MD_LEVEL=container。
     let devices = if info.raid_disks > 0 {
-        writeln!(output, "MD_LEVEL={}", level_name(info.level)).ok();
+        writeln!(output, "MD_LEVEL={}", level_name(level_text)).ok();
         info.raid_disks
     } else {
         if is_container {
@@ -11405,12 +12096,12 @@ fn write_detail_member(
             disk.number, disk.major, disk.minor, disk.raid_disk
         )
     };
-    line.push_str(&member_state_words(
-        disk,
-        raid_disks,
-        info.level,
-        info.layout.max(0),
-    ));
+    line.push_str(&if raid_disks > 0 {
+        // Detail.c:743：raid_disks 为 0（没启动的节点）时状态词一个都不打。
+        member_state_words(disk, raid_disks, info.level, info.layout.max(0))
+    } else {
+        String::new()
+    });
     match path {
         Some(path) => {
             let _ = write!(line, "   {}", path.display());
@@ -11463,8 +12154,13 @@ fn format_detail(
     // 读 sysfs 的 metadata_version 一次即可，external/is_container 与下面的 sra 共用。
     let metadata_version = read_sysfs(&name, "metadata_version");
     let meta_pair = metadata_version.as_deref().map(sysfs_metadata_pair);
-    // Detail.c:99 的 external 和 Detail.c:121 的 is_container 都以 sysfs 版本为准。
+    // Detail.c:101 的 external 和 Detail.c:121 的 is_container 都以 sysfs 版本为准。
     let external = matches!(meta_pair, Some((-1, -2)));
+    // Detail.c:91 只读一次 sysfs_read；候选把其中 inactive 要用的 array_state（
+    // Detail.c:101，读不到即 sra==NULL，反而按“活动”处理）与 ENODEV 回退/成员表要用的
+    // devs 合在两处：array_state 先读，devs 只在真的用得上时才枚举。
+    let inactive = detail_state_is_inactive(read_sysfs(&name, "array_state").as_deref());
+    let mut devs = inactive.then(|| detail_sysfs_array(&name));
     let info = match get_array_info_os(&file) {
         Ok(info) => info,
         Err(error) => {
@@ -11478,8 +12174,9 @@ fn format_detail(
                     ),
                 });
             }
+            let sra = devs.get_or_insert_with(|| detail_sysfs_array(&name));
             if meta_pair.map_or(true, |(major, minor)| major == -1 && minor == -1)
-                && sysfs_dev_members(&name).is_empty()
+                && sra.members.is_empty()
             {
                 return Err(RaidError::Command {
                     code: 1,
@@ -11493,13 +12190,17 @@ fn format_detail(
             ArrayInfo {
                 major_version,
                 minor_version,
+                // Detail.c:111 的 array = sra->array：只有 sysfs 读得到的这几项是非零，
+                // level/layout/chunk_size/ctime/utime/state 都还是 xcalloc 的 0。
+                raid_disks: sra.raid_disks,
+                nr_disks: sra.nr_disks,
+                working_disks: sra.working_disks,
+                active_disks: sra.active_disks,
+                spare_disks: sra.spare_disks,
                 ..ArrayInfo::default()
             }
         }
     };
-    // Detail.c:101 的 inactive 同样只看 sysfs：array_state 读不到意味着 sysfs_read 直接
-    // 失败（sra==NULL），上游反而按“活动”处理。
-    let inactive = detail_state_is_inactive(read_sysfs(&name, "array_state").as_deref());
     let is_container = info.raid_disks == 0 && external;
     // 上游 Detail.c 的 Version/Preferred Minor/Persistence 以及 brief/export 的
     // metadata= 均以 sysfs metadata_version 为准：--build 的非持久阵列该文件内容是
@@ -11509,7 +12210,12 @@ fn format_detail(
         Some((major, text)) if *major < 0 => text.clone(),
         _ => format!("{}.{}", info.major_version, info.minor_version),
     };
-    let members = kernel_members(&file, &name);
+    let members = match &devs {
+        // Detail.c:461-466：inactive 时 disks[] 直接来自 sra->devs，根本不看 GET_DISK_INFO
+        //（没启动的阵列那个 ioctl 会全部失败）。
+        Some(devs) if inactive => devs.members.clone(),
+        _ => kernel_members(&file, &name),
+    };
     // Detail.c:168-172：取样本超级块时要跳过 “不是 ACTIVE” 的成员盘（容器除外）。故障
     // 盘的超级块内核不会再写，读它就只能拿到降级前的旧 Events（VM g94 A1：上游 --detail
     // 在 --fail 之后读到 18，候选读了被标 faulty 的第一台盘停在 17）。
@@ -11548,11 +12254,21 @@ fn format_detail(
         .map(Superblock::uuid_string)
         .or_else(|| member_super0.as_ref().map(Super0::uuid_string))
         .unwrap_or_default();
+    // Detail.c:327-330：`str = (inactive && info) ? map_num(pers, info->array.level) :
+    // map_num(pers, array.level)`。没启动的节点 array.level 就是 sysfs 那个 0（
+    // Detail.c:111 的 array = sra->array 不会去读 level），只有成员超级块能给出真实
+    // 级别；brief/export 的 level=/MD_LEVEL 用的也是同一个 str（Detail.c:232/371）。
+    let level_text = match (inactive, &member_superblock, &member_super0) {
+        (true, Some(sb), _) => sb.level,
+        (true, None, Some(sb)) => sb.level,
+        _ => info.level,
+    };
     if export {
         return Ok((
             format_detail_export(
                 &name,
                 &info,
+                level_text,
                 member_superblock.as_ref(),
                 member_super0.as_ref(),
                 no_devices,
@@ -11580,6 +12296,8 @@ fn format_detail(
                 // Detail.c:384-388：brief 的 metadata= 与 Version 行同规则，sysfs 版本
                 // 为负时用它的文本（none → 空串、external:X → X）。
                 &metadata,
+                // Detail.c:371 的 level= 用的也是那个 str。
+                level_text,
                 &devices,
                 spares,
                 &uuid,
@@ -11614,7 +12332,7 @@ fn format_detail(
         )
         .ok();
     }
-    writeln!(output, "        Raid Level : {}", level_name(info.level)).ok();
+    writeln!(output, "        Raid Level : {}", level_name(level_text)).ok();
     if array_bytes != 0 {
         writeln!(
             output,
@@ -11680,20 +12398,26 @@ fn format_detail(
             ""
         };
         writeln!(output, "             State : {state}{not_started} ").ok();
+    } else if inactive && !is_container {
+        // Detail.c:532-533：raid_disks 为 0 的非容器节点只补一行 “State : inactive”，
+        // 后面那行空行由统一的 writeln 负责。
+        writeln!(output, "             State : inactive").ok();
+    }
+    // Detail.c:536-544：三组计数行各自有自己的门框，Working Devices 只看
+    // working_disks > 0，并不在 raid_disks 里面（没启动的阵列就只打这一行）。
+    if info.raid_disks > 0 {
         writeln!(output, "    Active Devices : {}", info.active_disks.max(0)).ok();
-        if info.working_disks > 0 {
-            writeln!(output, "   Working Devices : {}", info.working_disks).ok();
-        }
+    }
+    if info.working_disks > 0 {
+        writeln!(output, "   Working Devices : {}", info.working_disks).ok();
+    }
+    if info.raid_disks > 0 {
         writeln!(output, "    Failed Devices : {}", info.failed_disks.max(0)).ok();
         // 上游 external 阵列（metadata=imsm/ddf 容器，sysfs metadata_version 的 -1/-2）
         // 没有 Spare Devices 行；标签本身是 5 空格，与其它统计行的 6 空格不同。
         if !external {
             writeln!(output, "     Spare Devices : {}", info.spare_disks.max(0)).ok();
         }
-    } else if inactive && !is_container {
-        // Detail.c:532-533：raid_disks 为 0 的非容器节点只补一行 “State : inactive”，
-        // 后面那行空行由统一的 writeln 负责。
-        writeln!(output, "             State : inactive").ok();
     }
     writeln!(output).ok();
     if matches!(info.level, 5 | 6) || (info.level == 0 && info.layout != 0) || info.level == 10 {
@@ -11820,6 +12544,7 @@ fn brief_detail_line(
     dev: &str,
     info: &ArrayInfo,
     metadata: &str,
+    level_text: i32,
     devices: &[String],
     spares: usize,
     uuid: &str,
@@ -11834,7 +12559,7 @@ fn brief_detail_line(
             let _ = write!(
                 line,
                 " level={} num-devices={}",
-                level_name(info.level),
+                level_name(level_text),
                 info.raid_disks
             );
         } else {
@@ -19017,6 +19742,21 @@ fn grow(command: &MdCommand) -> Result<CommandOutput> {
     // mdadm.c:1320-1327 的 “'1' is an unusual number of drives” 门就排在这次
     // open_mddev() 之后，所以只能在这里补。
     command.reject_unusual_drives()?;
+    // mdadm.c:1361-1364：open_mddev(1293)/集群门(1346) 之后、euid 门(1366) 之前的
+    // 最后一道选项检查：--backup-file 与 --data-offset（s.data_offset 已不是
+    // INVALID_SECTORS）不能同用，exit 2。候选的 super-user 门在 cli 层，所以只有
+    // root 轮能真正跑到这一支。
+    if command.option("--backup-file").is_some()
+        && command
+            .option("--data-offset")
+            .filter(|value| *value != "variable")
+            .is_some()
+    {
+        return Err(RaidError::Command {
+            code: 2,
+            stderr: "mdadm: --backup-file and --data-offset are incompatible\n".into(),
+        });
+    }
     let name = md_name(&array)?;
     let _lock = ArrayLock::acquire(&array, "grow")?;
     let file = open_block(&array, false)?;
@@ -20854,24 +21594,54 @@ mod tests {
         ];
         // 上游实测：ARRAY 行用命令行设备名，字段顺序 metadata → spares → UUID。
         assert_eq!(
-            brief_detail_line(false, "/dev/md100", &info, "1.2", &devices, 0, uuid, false),
+            brief_detail_line(
+                false,
+                "/dev/md100",
+                &info,
+                "1.2",
+                info.level,
+                &devices,
+                0,
+                uuid,
+                false
+            ),
             format!("ARRAY /dev/md100 metadata=1.2 UUID={uuid}\n")
         );
         // 降级/非活动阵列关键字切换为 INACTIVE-ARRAY；spare 按 disk.state==0 计数。
         assert_eq!(
-            brief_detail_line(true, "/dev/md100", &info, "1.2", &devices, 1, uuid, false),
+            brief_detail_line(
+                true,
+                "/dev/md100",
+                &info,
+                "1.2",
+                info.level,
+                &devices,
+                1,
+                uuid,
+                false
+            ),
             format!("INACTIVE-ARRAY /dev/md100 metadata=1.2 spares=1 UUID={uuid}\n")
         );
         // -v 追加 level/num-devices，并另起一行输出排序后的 devices=。
         assert_eq!(
-            brief_detail_line(false, "/dev/md100", &info, "1.2", &devices, 1, uuid, true),
+            brief_detail_line(false, "/dev/md100", &info, "1.2", info.level, &devices, 1, uuid, true),
             format!(
                 "ARRAY /dev/md100 level=raid1 num-devices=2 metadata=1.2 spares=1 UUID={uuid}\n   devices=/dev/loop17,/dev/loop18,/dev/loop19\n"
             )
         );
         // 无超级块（拿不到 UUID）时仍输出可用的前缀字段。
         assert_eq!(
-            brief_detail_line(false, "/dev/md100", &info, "1.2", &[], 0, "", false),
+            brief_detail_line(
+                false,
+                "/dev/md100",
+                &info,
+                "1.2",
+                info.level,
+                &[],
+                0,
+                "",
+                false
+            ),
             "ARRAY /dev/md100 metadata=1.2\n"
         );
         // create/build 失败残留的空壳：raid_disks=0 不走 -v 的 level=，VM 实测
@@ -20882,12 +21652,12 @@ mod tests {
             ..ArrayInfo::default()
         };
         assert_eq!(
-            brief_detail_line(true, "/dev/md126", &shell, "1.2", &[], 0, "", true),
+            brief_detail_line(true, "/dev/md126", &shell, "1.2", 5, &[], 0, "", true),
             "INACTIVE-ARRAY /dev/md126 num-devices=0 metadata=1.2\n"
         );
         // --build 阵列的 sysfs metadata_version 是 "none"，上游给空的 metadata=。
         assert_eq!(
-            brief_detail_line(false, "/dev/md127", &shell, "", &[], 0, "", false),
+            brief_detail_line(false, "/dev/md127", &shell, "", 0, &[], 0, "", false),
             "ARRAY /dev/md127 metadata=\n"
         );
     }
@@ -21289,6 +22059,138 @@ mod tests {
         assert_eq!(
             backup_link_path("md124"),
             PathBuf::from("/run/mdadm/backup_file-md124")
+        );
+    }
+
+    #[test]
+    fn backup_super_checksum_repeats_the_first_byte() {
+        // Grow.c:750-757 的循环体是 buf[0]，所以只要首字节与长度相同，两份完全不同的
+        // 备份头会算出同一个校验和。这不是候选的 bug，不能“修正”成逐字节累加。
+        assert_eq!(
+            backup_super_csum(b"md_backup_data-1", 64),
+            backup_super_csum(b"md_backup_data-2", 64)
+        );
+        assert_ne!(
+            backup_super_csum(b"md_backup_data-1", 64),
+            backup_super_csum(b"nd_backup_data-1", 64)
+        );
+    }
+
+    #[test]
+    fn backup_super_gates_follow_grow_restart() {
+        // Grow.c:4737-4845 的门链：读满 512 → magic → 两份校验和 → set_uuid → mtime →
+        // nonew → 次副本。逐条改动看候选的播报与返回值。
+        let dir = tempfile::tempdir().unwrap();
+        let uuid = [7u8; 16];
+        let utime = 1_700_000_000u32;
+        let reshape = |progress: u64| ReshapeContent {
+            active: 1,
+            delta_disks: 1,
+            level: 5,
+            new_level: 5,
+            raid_disks: 4,
+            progress,
+            chunk_sectors: 1024,
+            new_chunk_sectors: 512,
+            utime,
+            uuid,
+        };
+        let build = |magic: &[u8],
+                     set_uuid: [u8; 16],
+                     mtime: u32,
+                     devstart: u64,
+                     arraystart: u64,
+                     length: u64| {
+            let mut raw = vec![0u8; 512];
+            raw[0..16].copy_from_slice(magic);
+            raw[16..32].copy_from_slice(&set_uuid);
+            raw[32..40].copy_from_slice(&u64::to_le_bytes(u64::from(mtime)));
+            raw[40..48].copy_from_slice(&u64::to_le_bytes(devstart));
+            raw[48..56].copy_from_slice(&u64::to_le_bytes(arraystart));
+            raw[56..64].copy_from_slice(&u64::to_le_bytes(length));
+            let csum = backup_super_csum(&raw, 64);
+            raw[64..68].copy_from_slice(&u32::to_le_bytes(csum));
+            raw
+        };
+        let probe = |raw: &[u8], second: &[u8], second_at: u64, total: usize, progress: u64| {
+            let path = dir.path().join("bsb");
+            // 写完还要能被 aligned_read 读，所以不能是 File::create()（只写）。
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(raw).unwrap();
+            file.seek(SeekFrom::Start(second_at)).unwrap();
+            file.write_all(second).unwrap();
+            file.set_len(total as u64).unwrap();
+            let mut notes = String::new();
+            let ok = backup_super_usable(&file, 0, "bk", &reshape(progress), true, &mut notes);
+            (ok, notes)
+        };
+        let good = build(b"md_backup_data-1", uuid, utime, 16, 1000, 1);
+        // devstart=16 → 次副本落在 16*512-4096 = 4096。
+        let (ok, notes) = probe(&good, &good, 4096, 4608, 0);
+        assert!(ok, "全过的备份应该报缺口而不是逐条门：{notes}");
+        assert_eq!(notes, "");
+        // magic 不是 -1/-2：“No backup metadata”，且只看 verbose。
+        let junk = build(b"md_backup_data-0", uuid, utime, 16, 1000, 1);
+        let (ok, notes) = probe(&junk, &junk, 4096, 4608, 0);
+        assert!(!ok);
+        assert_eq!(notes, "mdadm: No backup metadata on bk\n");
+        // 校验和算错（Grow.c:4746-4751）。
+        let mut bad_csum = good.clone();
+        bad_csum[64] ^= 0xa5;
+        let (ok, notes) = probe(&bad_csum, &good, 4096, 4608, 0);
+        assert!(!ok);
+        assert_eq!(notes, "mdadm: Bad backup-metadata checksum on bk\n");
+        // set_uuid 与阵列不符（Grow.c:4757-4762）。
+        let other = build(b"md_backup_data-1", [9u8; 16], utime, 16, 1000, 1);
+        let (ok, notes) = probe(&other, &other, 4096, 4608, 0);
+        assert!(!ok);
+        assert_eq!(notes, "mdadm: Wrong uuid on backup-metadata on bk\n");
+        // mtime 比 utime 早 3 小时：越出 2 小时区间，两句都不受 verbose 控制。
+        let old = build(b"md_backup_data-1", uuid, utime - 3 * 60 * 60, 16, 1000, 1);
+        let (ok, notes) = probe(&old, &old, 4096, 4608, 0);
+        assert!(!ok);
+        assert_eq!(
+            notes,
+            "mdadm: too-old timestamp on backup-metadata on bk\n\
+             mdadm: If you think it is should be safe, try 'export MDADM_GROW_ALLOW_OLD=1'\n"
+        );
+        // 段落没盖住 reshape_progress（Grow.c:4789-4798）。
+        let (ok, notes) = probe(&good, &good, 4096, 4608, 5000);
+        assert!(!ok);
+        assert_eq!(
+            notes,
+            "mdadm: backup-metadata found on bk but is not needed\n"
+        );
+        // v1 的 length==0 是静默 continue（Grow.c:4786）。
+        let empty = build(b"md_backup_data-1", uuid, utime, 16, 1000, 0);
+        let (ok, notes) = probe(&empty, &empty, 4096, 4608, 0);
+        assert!(!ok);
+        assert_eq!(notes, "");
+        // 次副本没落在 4K 之前（devstart=7 → 3584-4096 为负，lseek EINVAL）。
+        let misplaced = build(b"md_backup_data-1", uuid, utime, 7, 1000, 1);
+        let (ok, notes) = probe(&misplaced, &misplaced, 4096, 4608, 0);
+        assert!(!ok);
+        assert_eq!(
+            notes,
+            "mdadm: Failed to verify secondary backup-metadata block on bk\n"
+        );
+        // 次副本内容不一致：v1 只比前 68 字节（Grow.c:4841-4845）。
+        let mut differing = good.clone();
+        differing[100] ^= 0xff;
+        let (ok, notes) = probe(&good, &differing, 4096, 4608, 0);
+        assert!(ok, "pad 之后的差异不在比对范围：{notes}");
+        differing[..68].copy_from_slice(&good[..68]);
+        differing[16] ^= 0xff;
+        let (ok, notes) = probe(&good, &differing, 4096, 4608, 0);
+        assert!(!ok);
+        assert_eq!(
+            notes,
+            "mdadm: Failed to verify secondary backup-metadata block on bk\n"
         );
     }
 
@@ -21843,6 +22745,77 @@ mod tests {
             output,
             "       3       7       16        3      active sync set-B writemostly   /dev/loop16\n"
         );
+    }
+
+    #[test]
+    fn detail_sysfs_array_counts_follow_sysfs_read() {
+        // sysfs.c:323/369-385：nr_disks 在 block/dev 之前自增，working/active/spare 只统计
+        // 真正入列的成员；slot 不是纯数字就是 raid_disk = -1（sysfs.c:320-321），
+        // Detail.c 的成员表因此那一列打 “-”。
+        let root =
+            std::env::temp_dir().join(format!("raidman-detail-sysfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let md = root.join("md");
+        fs::create_dir_all(&md).unwrap();
+        fs::write(md.join("raid_disks"), "0\n").unwrap();
+        let make = |slot: &str, dev: &str, state: &str, block_state: &str, name: &str| {
+            let block = root.join(format!("blk-{name}"));
+            fs::create_dir_all(block.join("device")).unwrap();
+            fs::write(block.join("dev"), format!("{dev}\n")).unwrap();
+            fs::write(block.join("device/state"), format!("{block_state}\n")).unwrap();
+            let dir = md.join(format!("dev-{name}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("slot"), format!("{slot}\n")).unwrap();
+            fs::write(dir.join("state"), format!("{state}\n")).unwrap();
+            std::os::unix::fs::symlink(&block, dir.join("block")).unwrap();
+        };
+        make("none", "7:19", "spare", "reachable", "loop19");
+        make("1", "7:20", "in_sync", "reachable", "loop20");
+        make("2", "7:21", "faulty", "reachable", "loop21");
+        // 块设备自己转成 offline 的成员不进 devs，但 nr_disks 已经加过了
+        //（sysfs.c:323 在 sysfs.c:337-345 之前）。
+        make("4", "7:23", "in_sync", "offline", "loop23");
+        // 已热摘的陈旧引用：block 下读不到 dev，同样只计 nr_disks。
+        let stale = md.join("dev-loop22");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("slot"), "3\n").unwrap();
+        let sra = detail_sysfs_array_in(&md);
+        assert_eq!(sra.raid_disks, 0);
+        assert_eq!(
+            (
+                sra.nr_disks,
+                sra.working_disks,
+                sra.active_disks,
+                sra.spare_disks
+            ),
+            (5, 2, 1, 1)
+        );
+        let mut members = sra.members.clone();
+        members.sort_by_key(|member| member.disk.minor);
+        assert_eq!(members.len(), 3);
+        assert_eq!(
+            members
+                .iter()
+                .map(|member| {
+                    (
+                        member.disk.number,
+                        member.disk.major,
+                        member.disk.minor,
+                        member.disk.raid_disk,
+                        member.disk.state,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                (-1, 7, 19, -1, 0),
+                (-1, 7, 20, 1, DISK_SYNC),
+                (-1, 7, 21, 2, DISK_FAULTY),
+            ]
+        );
+        // 临时目录里的伪块设备在 /dev 下没有名字，路径只能是 None（Detail.c 会打
+        // “missing”，不拿 sysfs 目录名当设备路径）。
+        assert!(members.iter().all(|member| member.path.is_none()));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

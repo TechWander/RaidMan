@@ -27,6 +27,9 @@ pub const FEATURE_RECOVERY_OFFSET: u32 = 1 << 1;
 pub const FEATURE_RESHAPE_ACTIVE: u32 = 1 << 2;
 pub const FEATURE_BAD_BLOCKS: u32 = 1 << 3;
 pub const FEATURE_REPLACEMENT: u32 = 1 << 4;
+/// super1.c:136：reshape 不改盘数但方向是往回退（--update=revert-reshape 在
+/// delta_disks==0 时异或这一位）。
+pub const FEATURE_RESHAPE_BACKWARDS: u32 = 1 << 5;
 pub const FEATURE_NEW_OFFSET: u32 = 1 << 6;
 /// super1.c:144 MD_FEATURE_JOURNAL（--write-journal 阵列），--update=ppl 要拦它。
 pub const FEATURE_JOURNAL: u32 = 1 << 9;
@@ -86,8 +89,8 @@ pub struct Superblock {
 
 /// `--assemble --update=X` 在 1.x 上真正落地的取值（super1.c:1184-1616 那个 switch 里
 /// 用户可见的一支，外加 super1.c:1484 的 devicesize）。上游还有 spec 内部值
-/// （force-one/force-array/assemble）、cluster（nodes/home-cluster）、metadata 和
-/// revert-reshape 等分支，候选没实现的那些由 cli/native 按取值拦住，不会进到这里。
+/// （force-one/force-array/assemble）与 cluster 专用的 nodes/home-cluster，那几支由
+/// native 的 update_member_super1 按取值报缺口，不会进到这里。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssembleUpdate {
     Name,
@@ -104,6 +107,12 @@ pub enum AssembleUpdate {
     LayoutOriginal,
     LayoutAlternate,
     LayoutUnspecified,
+    /// super1.c:1496-1578：把在途 reshape 的“目标”状态换回“原”状态（盘数、layout、
+    /// chunk、new_offset 全部取反）。
+    RevertReshape,
+    /// 同一个分支的 UOPT_SPEC_REVERT_RESHAPE_NOBACKUP 变体：Assemble.c:700-705 在
+    /// `--update=revert-reshape --invalid-backup` 时走它，reshape 还没起步就只清特征位。
+    RevertReshapeNoBackup,
 }
 
 /// Assemble.c:686-711 交给 update_super1() 的那份 `content` 加上下文。
@@ -499,7 +508,9 @@ impl Superblock {
             chunksize: le32(bytes, 88),
             raid_disks: le32(bytes, 92),
             bitmap_offset: le32(bytes, 96) as i32,
-            new_level: le32(bytes, 96) as i32,
+            // super1.c:66：new_level 是 union{bitmap_offset;ppl} 之后的独立 __u32，
+            // 不是同一个字（老内核 md_p.h 里它们是 union，mdadm 4.3 已分开）。
+            new_level: le32(bytes, 100) as i32,
             reshape_position: le64(bytes, 104),
             delta_disks: le32(bytes, 112) as i32,
             new_layout: le32(bytes, 116),
@@ -586,11 +597,16 @@ impl Superblock {
             chunksize,
             raid_disks,
             bitmap_offset: 0,
-            new_level: level,
+            // init_super1（super1.c:1627-1631）拿到的是 SUPER1_SIZE 的清零缓冲，
+            // write_init_super1 只填 level/layout/chunksize 本身，从不碰 new_* 与
+            // reshape_position/delta_disks（super1.c:1959-2110 的赋值清单里没有这几
+            // 个字段）——它们只由内核在 reshape 途中经 update_super1 写。parity-v52
+            // 把这几列加进 save_super 后，所有 *-create 用例都栽在这里。
+            new_level: 0,
             reshape_position: 0,
             delta_disks: 0,
-            new_layout: layout,
-            new_chunk: chunksize,
+            new_layout: 0,
+            new_chunk: 0,
             new_offset: 0,
             data_offset,
             data_size: 0,
@@ -1198,6 +1214,74 @@ impl Superblock {
                     };
                 }
             }
+            // super1.c:1496-1578：revert-reshape。
+            // 1) 没在途 reshape → pr_err + rv=-2（仍会走到 1613 重算校验和，但调用方
+            //    Assemble.c:712 见到 err<0 直接放弃装配，不会 store_super）。
+            // 2) NOBACKUP 变体 + reshape_position==0 + delta 非零（或 delta==0 且没标
+            //    BACKWARDS）：reshape 根本没起步，只需清掉 RESHAPE_ACTIVE 并把盘数退回
+            //    delta_disks（super1.c:1515-1525）。注意上游比的是
+            //    `__le32_to_cpu(sb->delta_disks) > 0`，而 delta_disks 在超级块里是
+            //    __u32（super1.c:45），所以缩容途中的 -1（盘上 0xFFFFFFFF）也算“> 0”，
+            //    捷径对 delta<0 同样成立；只有 delta==0 且带 BACKWARDS 才落普通反转分支。
+            //    VM g143 s5 实测：上游把 raid=3/delta=-1 直接写成 raid=4/delta=0/fm=0，
+            //    layout/chunk 一律不换向。
+            // 3) 其余情况按 level456 的对齐门检验后“取反”：盘数减去 delta、delta 取反
+            //    （delta==0 时改成异或 RESHAPE_BACKWARDS）、layout/chunk 与新旧互换、
+            //    NEW_OFFSET 开着时把 data_offset/data_size/new_offset 三笔一起翻。
+            AssembleUpdate::RevertReshape | AssembleUpdate::RevertReshapeNoBackup => {
+                if self.feature_map & FEATURE_RESHAPE_ACTIVE == 0 {
+                    return Err(AssembleUpdateFailure::Aborted(format!(
+                        "mdadm: No active reshape to revert on {}\n",
+                        context.devname
+                    )));
+                }
+                if matches!(kind, AssembleUpdate::RevertReshapeNoBackup)
+                    && self.reshape_position == 0
+                    && (self.delta_disks != 0 || self.feature_map & FEATURE_RESHAPE_BACKWARDS == 0)
+                {
+                    self.feature_map &= !FEATURE_RESHAPE_ACTIVE;
+                    self.raid_disks = (self.raid_disks as i32 - self.delta_disks) as u32;
+                    self.delta_disks = 0;
+                } else {
+                    // mdadm.h:885 is_level456()。
+                    if matches!(self.level, 4 | 5 | 6) {
+                        // super1.c:1539-1551：reshape_position 必须是“新布局下每个
+                        // stripe 的数据区长度”的整数倍，否则只能搬块，上游直接拒。
+                        // 减数是 raid6 两路校验、其它 level456 一路（super1.c:1544-1546）。
+                        let data_disks = self.raid_disks as i64
+                            - i64::from(self.delta_disks)
+                            - (i64::from(self.level == 6) + 1);
+                        let step = i64::from(self.new_chunk).checked_mul(data_disks);
+                        let misaligned = match step {
+                            Some(step) if step != 0 => (self.reshape_position as i64) % step != 0,
+                            // 上游这里会除零崩溃；内核写的 reshape 超级块在 level456 上
+                            // new_chunk 恒非零（md.c:2168），走不到这一支。
+                            _ => true,
+                        };
+                        if misaligned {
+                            return Err(AssembleUpdateFailure::Aborted(
+                                "mdadm: Reshape position is not suitably aligned.\n\
+                                 mdadm: Try normal assembly and stop again\n"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    self.raid_disks = (self.raid_disks as i32 - self.delta_disks) as u32;
+                    if self.delta_disks == 0 {
+                        self.feature_map ^= FEATURE_RESHAPE_BACKWARDS;
+                    } else {
+                        self.delta_disks = -self.delta_disks;
+                    }
+                    std::mem::swap(&mut self.new_layout, &mut self.layout);
+                    std::mem::swap(&mut self.new_chunk, &mut self.chunksize);
+                    if self.feature_map & FEATURE_NEW_OFFSET != 0 {
+                        let delta = i64::from(self.new_offset);
+                        self.data_offset = (self.data_offset as i64 + delta) as u64;
+                        self.new_offset = -self.new_offset;
+                        self.data_size = (self.data_size as i64 - delta) as u64;
+                    }
+                }
+            }
         }
         // super1.c:1613：switch 出来无论改没改成都要重算校验和。
         self.refresh_checksum();
@@ -1214,11 +1298,10 @@ impl Superblock {
         let mut bytes = vec![0u8; SUPERBLOCK_BYTES];
         put_u32(&mut bytes, 0, MD_SB_MAGIC);
         put_u32(&mut bytes, 4, 1);
-        put_u32(
-            &mut bytes,
-            8,
-            self.feature_map & !(FEATURE_REPLACEMENT | FEATURE_NEW_OFFSET),
-        );
+        // super1.c:1764-1830 的 store_super1 原样写回缓冲区，用户态从不清理特征位：
+        // MD_FEATURE_REPLACEMENT/NEW_OFFSET 是内核在 reshape/replace 期间写的
+        // （md.c:2162/2177），掩掉会让在途状态在 mdadm 重写超级块后凭空消失。
+        put_u32(&mut bytes, 8, self.feature_map);
         bytes[16..32].copy_from_slice(&self.array_uuid);
         let name = self.name.as_bytes();
         let count = name.len().min(31);
@@ -1229,11 +1312,8 @@ impl Superblock {
         put_u64(&mut bytes, 80, self.size);
         put_u32(&mut bytes, 88, self.chunksize);
         put_u32(&mut bytes, 92, self.raid_disks);
-        if self.reshape_active() {
-            put_u32(&mut bytes, 96, self.new_level as u32);
-        } else {
-            put_u32(&mut bytes, 96, self.bitmap_offset as u32);
-        }
+        put_u32(&mut bytes, 96, self.bitmap_offset as u32);
+        put_u32(&mut bytes, 100, self.new_level as u32);
         put_u64(&mut bytes, 104, self.reshape_position);
         put_u32(&mut bytes, 112, self.delta_disks as u32);
         put_u32(&mut bytes, 116, self.new_layout);
@@ -1326,14 +1406,27 @@ impl Superblock {
             .unwrap_or(ROLE_FAULTY)
     }
 
+    /// super1.c:1125-1136 getinfo_super1：RESHAPE_ACTIVE 开着且 delta_disks<0 时，盘上的
+    /// raid_disks 记的是“缩容完成后”的新值，getinfo 要先 `-= delta_disks` 抬回当前盘数；
+    /// 后面 dev_roles 计数、best[] 槽位、enough() 用的都是这个折后的值（Assemble.c:1641/1784）。
+    /// 扩容途中（delta>0）盘上已是新值，不再调整；0.90 没有 reshape 概念，恒返回原值。
+    pub fn assembly_raid_disks(&self) -> u32 {
+        if self.feature_map & FEATURE_RESHAPE_ACTIVE != 0 && self.delta_disks < 0 {
+            return (self.raid_disks as i32 - self.delta_disks) as u32;
+        }
+        self.raid_disks
+    }
+
     /// 上游 super1.c 的 working_disks：dev_roles 中 role < raid_disks 的槽位数，
     /// 即超级块认为“这个阵列还该有几块在役盘”。--fail/--remove 之后会变小，
-    /// --assemble --scan --no-degraded 就是拿它判定要不要启动。
+    /// --assemble --scan --no-degraded 就是拿它判定要不要启动。计数用的 raid_disks
+    /// 是 super1.c:1136 折过的那一个（`role < info->array.raid_disks`，1146）。
     pub fn working_disks(&self) -> usize {
+        let raid_disks = self.assembly_raid_disks();
         self.roles
             .iter()
             .take(self.max_dev as usize)
-            .filter(|role| **role < self.raid_disks as u16)
+            .filter(|role| **role < raid_disks as u16)
             .count()
     }
 
@@ -5167,6 +5260,38 @@ mod tests {
     }
 
     #[test]
+    fn create_superblock_leaves_reshape_fields_zero() {
+        // super1.c:1627 的 init_super1 拿清零缓冲，write_init_super1（super1.c:1959-2110）
+        // 从不写 new_level/new_layout/new_chunk/delta_disks/reshape_position：这几列
+        // 只有内核在 reshape 途中才会填。候选以前把它们预置成阵列自己的
+        // level/layout/chunk，parity-v52 的 save_super 一.dump 就暴露了。
+        let superblock = Superblock::create(
+            [3; 16],
+            "md127".into(),
+            5,
+            2,
+            262144,
+            128,
+            4,
+            4,
+            2048,
+            2,
+            &[],
+        );
+        let parsed = Superblock::parse(&superblock.raw).unwrap();
+        assert_eq!(parsed.level, 5);
+        assert_eq!(parsed.layout, 2);
+        assert_eq!(parsed.chunksize, 128);
+        assert_eq!(parsed.new_level, 0);
+        assert_eq!(parsed.new_layout, 0);
+        assert_eq!(parsed.new_chunk, 0);
+        assert_eq!(parsed.delta_disks, 0);
+        assert_eq!(parsed.reshape_position, 0);
+        assert_eq!(parsed.new_offset, 0);
+        assert!(!parsed.reshape_active());
+    }
+
+    #[test]
     fn reshape_superblock_serializes_new_level_union_field() {
         let mut superblock = Superblock::create(
             [2; 16],
@@ -5195,6 +5320,307 @@ mod tests {
         assert_eq!(parsed.delta_disks, 1);
         assert!(parsed.reshape_active());
         assert!(parsed.checksum_valid());
+    }
+
+    #[test]
+    fn reshape_superblock_keeps_bitmap_word_and_kernel_feature_bits() {
+        // 内核在 reshape/replacement 在途时会把 RESHAPE_ACTIVE、NEW_OFFSET、
+        // REPLACEMENT 写进盘上超级块（md.c:2157-2180），而 store_super1 原样回写
+        // 缓冲区（super1.c:1764）：候选重写时既不能掩这几位，也不能拿 new_level
+        // 去占 bitmap_offset 那个字（两者在 super1.c:59/66 里是不同偏移）。
+        let mut superblock = Superblock::create(
+            [3; 16],
+            "md127".into(),
+            5,
+            0,
+            262144,
+            1024,
+            3,
+            4,
+            2048,
+            2,
+            &[NewMember {
+                dev_number: 0,
+                role: Some(0),
+                device_uuid: [7; 16],
+                devflags: 0,
+            }],
+        );
+        superblock.bitmap_offset = 8;
+        superblock.new_level = 6;
+        superblock.delta_disks = 1;
+        superblock.new_offset = 2048;
+        superblock.feature_map |= FEATURE_BITMAP_OFFSET
+            | FEATURE_RESHAPE_ACTIVE
+            | FEATURE_NEW_OFFSET
+            | FEATURE_REPLACEMENT;
+        superblock.refresh_checksum();
+
+        assert_eq!(
+            u32::from_le_bytes(superblock.raw[96..100].try_into().unwrap()),
+            8,
+            "bitmap_offset 必须留在 96（super1.c:59）"
+        );
+        assert_eq!(
+            u32::from_le_bytes(superblock.raw[100..104].try_into().unwrap()),
+            6,
+            "new_level 必须写在 100（super1.c:66）"
+        );
+        let parsed = Superblock::parse(&superblock.raw).unwrap();
+        assert_eq!(parsed.bitmap_offset, 8);
+        assert_eq!(parsed.new_level, 6);
+        assert_eq!(parsed.new_offset, 2048);
+        assert_eq!(
+            parsed.feature_map,
+            FEATURE_BITMAP_OFFSET
+                | FEATURE_RESHAPE_ACTIVE
+                | FEATURE_NEW_OFFSET
+                | FEATURE_REPLACEMENT
+        );
+        assert!(parsed.checksum_valid());
+    }
+
+    /// 一份“reshape 在途”的 1.x 超级块：raid5、目标 3 盘、delta=-1（从 4 缩到 3），
+    /// layout/chunk 也在换（super1.c:64-70 的 new_layout/new_chunk）。
+    fn reshaping_superblock() -> Superblock {
+        let mut superblock = Superblock::create(
+            [4; 16],
+            "md127".into(),
+            5,
+            2,
+            131072,
+            1024,
+            3,
+            4,
+            2048,
+            2,
+            &[],
+        );
+        superblock.delta_disks = -1;
+        superblock.new_layout = 0;
+        superblock.new_chunk = 512;
+        superblock.feature_map |= FEATURE_RESHAPE_ACTIVE;
+        superblock.refresh_checksum();
+        superblock
+    }
+
+    #[test]
+    fn assemble_update_revert_reshape_needs_an_active_reshape() {
+        // super1.c:1499-1501：特征位没开着就是 rv=-2，调者不再补 not-understood。
+        let mut superblock = Superblock::create(
+            [4; 16],
+            "md127".into(),
+            5,
+            0,
+            131072,
+            1024,
+            3,
+            4,
+            2048,
+            2,
+            &[],
+        );
+        let error = superblock
+            .update_for_assemble(
+                AssembleUpdate::RevertReshape,
+                &assemble_context("", "revert-reshape", None),
+            )
+            .expect_err("no reshape");
+        assert!(
+            matches!(&error, AssembleUpdateFailure::Aborted(text) if text
+            == "mdadm: No active reshape to revert on /dev/md7\n")
+        );
+        // 同一条门在 NOBACKUP 变体上一样先跑（super1.c:1497 两个 case 共用）。
+        assert!(matches!(
+            superblock.update_for_assemble(
+                AssembleUpdate::RevertReshapeNoBackup,
+                &assemble_context("", "revert-reshape", None),
+            ),
+            Err(AssembleUpdateFailure::Aborted(_))
+        ));
+    }
+
+    #[test]
+    fn assemble_update_revert_reshape_flips_geometry_and_keeps_reshape_active() {
+        let mut superblock = reshaping_superblock();
+        superblock
+            .update_for_assemble(
+                AssembleUpdate::RevertReshape,
+                &assemble_context("", "revert-reshape", None),
+            )
+            .expect("revert");
+        // super1.c:1549-1556：raid_disks 减 delta、delta 取反（== 0 时才改成异或
+        // BACKWARDS）；reshape 仍然是“在途”，只是方向翻了过来。
+        assert_eq!(superblock.raid_disks, 4);
+        assert_eq!(superblock.delta_disks, 1);
+        assert_eq!(
+            superblock.feature_map & FEATURE_RESHAPE_ACTIVE,
+            FEATURE_RESHAPE_ACTIVE
+        );
+        assert_eq!(superblock.feature_map & FEATURE_RESHAPE_BACKWARDS, 0);
+        // super1.c:1558-1564：layout 与 chunk 各自和新值互换。
+        assert_eq!(superblock.layout, 0);
+        assert_eq!(superblock.new_layout, 2);
+        assert_eq!(superblock.chunksize, 512);
+        assert_eq!(superblock.new_chunk, 1024);
+        assert!(superblock.checksum_valid());
+    }
+
+    #[test]
+    fn assemble_update_revert_reshape_nobackup_stops_an_unstarted_grow() {
+        // super1.c:1515-1525：--invalid-backup 把 revert 换成 NOBACKUP 变体后，只要
+        // reshape 还没起步（position==0 且 delta>0，或 delta==0 且没 BACKWARDS），
+        // 就只清特征位、把盘数退回 delta，其余字段一个不碰。
+        let mut superblock = reshaping_superblock();
+        superblock.delta_disks = 1;
+        superblock.raid_disks = 3;
+        superblock.refresh_checksum();
+        superblock
+            .update_for_assemble(
+                AssembleUpdate::RevertReshapeNoBackup,
+                &assemble_context("", "revert-reshape", None),
+            )
+            .expect("nobackup shortcut");
+        assert_eq!(superblock.feature_map & FEATURE_RESHAPE_ACTIVE, 0);
+        assert_eq!(superblock.raid_disks, 2);
+        assert_eq!(superblock.delta_disks, 0);
+        assert_eq!(superblock.layout, 2);
+        assert_eq!(superblock.chunksize, 1024);
+        assert_eq!(superblock.new_chunk, 512);
+        assert!(superblock.checksum_valid());
+    }
+
+    #[test]
+    fn assemble_update_revert_reshape_nobackup_treats_delta_as_unsigned() {
+        // super1.c:45 的 delta_disks 是 __u32，super1.c:1517 又是 `__le32_to_cpu(..) > 0`，
+        // 所以缩容途中的 -1（盘上 0xFFFFFFFF）在 upstream 眼里同样是 “> 0”，NOBACKUP
+        // 照样走捷径（VM g143 s5：raid=3/delta=-1 revert+invalid-backup 后盘上是
+        // fm=0 raid=4 delta=0，layout/chunk 完全没换）。
+        let mut superblock = reshaping_superblock();
+        superblock
+            .update_for_assemble(
+                AssembleUpdate::RevertReshapeNoBackup,
+                &assemble_context("", "revert-reshape", None),
+            )
+            .expect("unsigned delta shortcut");
+        assert_eq!(superblock.feature_map & FEATURE_RESHAPE_ACTIVE, 0);
+        assert_eq!(superblock.raid_disks, 4);
+        assert_eq!(superblock.delta_disks, 0);
+        assert_eq!(superblock.layout, 2);
+        assert_eq!(superblock.new_layout, 0);
+        assert_eq!(superblock.chunksize, 1024);
+        assert_eq!(superblock.new_chunk, 512);
+        assert!(superblock.checksum_valid());
+    }
+
+    #[test]
+    fn assembly_raid_disks_folds_a_shrinking_reshape() {
+        // super1.c:1135-1136：只有 RESHAPE_ACTIVE 开着且 delta<0 才把盘数抬回当前值，
+        // working_disks（super1.c:1146）也按抬完的那份数数。
+        let mut superblock = Superblock::create(
+            [4; 16],
+            "md127".into(),
+            5,
+            2,
+            131072,
+            1024,
+            3,
+            4,
+            2048,
+            2,
+            &[],
+        );
+        assert_eq!(superblock.assembly_raid_disks(), 3);
+        superblock.delta_disks = -1;
+        superblock.feature_map |= FEATURE_RESHAPE_ACTIVE;
+        assert_eq!(superblock.assembly_raid_disks(), 4);
+        superblock.roles = vec![0, 1, 2, 3];
+        superblock.max_dev = 4;
+        superblock.dev_number = 3;
+        // role 3 在折后的 4 盘里算在役；没折叠就被当成越界备盘（VM g143 S 族多出的
+        // 那句 “has wrong state in superblock” 就是这么来的）。
+        assert_eq!(superblock.working_disks(), 4);
+        // 扩容途中（delta>0）盘上已经是新值，不再折。
+        superblock.delta_disks = 1;
+        assert_eq!(superblock.assembly_raid_disks(), 3);
+    }
+
+    #[test]
+    fn assemble_update_revert_reshape_nobackup_still_flips_a_backwards_reshape() {
+        // super1.c:1519-1521：delta==0 且 BACKWARDS 开着时 reshape 已经动过，
+        // NOBACKUP 也不能走捷径，只能进普通反转分支（super1.c:1553-1555 把
+        // BACKWARDS 异或掉）。
+        let mut superblock = reshaping_superblock();
+        superblock.delta_disks = 0;
+        superblock.feature_map |= FEATURE_RESHAPE_BACKWARDS;
+        superblock.refresh_checksum();
+        superblock
+            .update_for_assemble(
+                AssembleUpdate::RevertReshapeNoBackup,
+                &assemble_context("", "revert-reshape", None),
+            )
+            .expect("nobackup fallthrough");
+        assert_eq!(
+            superblock.feature_map & FEATURE_RESHAPE_ACTIVE,
+            FEATURE_RESHAPE_ACTIVE
+        );
+        assert_eq!(superblock.feature_map & FEATURE_RESHAPE_BACKWARDS, 0);
+        assert_eq!(superblock.raid_disks, 3);
+        assert_eq!(superblock.chunksize, 512);
+    }
+
+    #[test]
+    fn assemble_update_revert_reshape_checks_level456_alignment() {
+        // super1.c:1539-1552：reshape_position 必须是 new_chunk*(raid_disks-delta-1)
+        // 的整数倍（raid6 再减 1），否则只能搬块，上游直接 rv=-2 退出。
+        let mut superblock = reshaping_superblock();
+        // (3 - (-1) - 1) * 512 == 1536，512 不是它的整数倍。
+        superblock.reshape_position = 512;
+        superblock.refresh_checksum();
+        let error = superblock
+            .update_for_assemble(
+                AssembleUpdate::RevertReshape,
+                &assemble_context("", "revert-reshape", None),
+            )
+            .expect_err("misaligned");
+        assert!(
+            matches!(&error, AssembleUpdateFailure::Aborted(text) if text
+            == "mdadm: Reshape position is not suitably aligned.\n\
+                mdadm: Try normal assembly and stop again\n")
+        );
+        // raid6 多减一路校验盘：(3 - (-1) - 2) * 512 == 1024，1024 正好对齐。
+        let mut raid6 = reshaping_superblock();
+        raid6.level = 6;
+        raid6.reshape_position = 1024;
+        raid6.refresh_checksum();
+        raid6
+            .update_for_assemble(
+                AssembleUpdate::RevertReshape,
+                &assemble_context("", "revert-reshape", None),
+            )
+            .expect("raid6 aligned");
+        assert_eq!(raid6.raid_disks, 4);
+    }
+
+    #[test]
+    fn assemble_update_revert_reshape_moves_new_offset_into_data_area() {
+        // super1.c:1565-1573：NEW_OFFSET 开着时 data_offset/data_size/new_offset
+        // 三笔一起翻（offset 往里挤一块，可用区反过来少一块）。
+        let mut superblock = reshaping_superblock();
+        superblock.new_offset = 1024;
+        superblock.data_size = 65536;
+        superblock.feature_map |= FEATURE_NEW_OFFSET;
+        superblock.refresh_checksum();
+        superblock
+            .update_for_assemble(
+                AssembleUpdate::RevertReshape,
+                &assemble_context("", "revert-reshape", None),
+            )
+            .expect("new offset revert");
+        assert_eq!(superblock.data_offset, 3072);
+        assert_eq!(superblock.new_offset, -1024);
+        assert_eq!(superblock.data_size, 64512);
+        assert!(superblock.checksum_valid());
     }
 
     #[test]

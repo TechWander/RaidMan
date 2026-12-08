@@ -1,13 +1,14 @@
 # raidman-mdadm 与上游 mdadm 4.3 效率对比
 
-测试时间：2026-12-01 至 2026-12-07。测试对象：
+测试时间：2026-12-01 至 2026-12-08。测试对象：
 
 - 上游基准 `/sbin/mdadm.probe`：`mdadm - v4.3 - 2024-02-15 - Ubuntu 4.3-1ubuntu2.1`
   （md5 `3509e45abcfd7b27d330fb3d1f1acf2d`）
 - 候选 `/tmp/raidman-mdadm`：本仓库 `crates/core` 的 native 后端兼容入口。**交付基线构件**
-  md5 `a19bee8676af0c7c4b93e454c17247a3`（与 parity-v51 全量对跑、`.state/test-all-v6.log`
-  全量门禁同一对构件），对应的全量测量在 **3.10**。历史轮次构件：`f53760cf…`（上一版交付
-  基线，parity-v46 / bench-v21，见 3.9）、`b1b87a19…`（parity-v33 / bench-v17，3.8）、
+  md5 `7d8c3ac8b43e3c99e35fb0f1cf0ab30c`（与 parity-v56 全量对跑、`.state/test-all-v7.log`
+  全量门禁同一对构件），对应的全量测量在 **3.11**。历史轮次构件：`a19bee86…`（上一版交付
+  基线，parity-v51 / bench-v22，见 3.10）、`f53760cf…`（parity-v46 / bench-v21，见 3.9）、
+  `b1b87a19…`（parity-v33 / bench-v17，3.8）、
   `ffd4b89e…`（stripe cache 入参修正后，见 5.6，parity-v14）、`0cfe4e3e…`（parity-v13，
   3.6）、`eec330fb…`（条纹缓存修正后，3.2–3.4）、`8ce24691…`（早停中间构建，仅 3.5）、
   `f9b29c5b…`（rgrow 毫秒精测的早期构建）。加入“错误修复建议”和“同步速率趋势”两项功能后
@@ -38,8 +39,8 @@
 rgrow 5 轮，10ms 量子口径）、`.state/rgrow-v16-pair.raw.txt`（最终构件的 rgrow 同轮两方
 配对 30 行）、`.state/rgrow-v16-ab.txt`（**up / 修复后 / 修复前 同轮三方 A/B，含每轮
 `stripe_cache_size` 读数**）、`.state/st-{up,ca}-{1,2}.txt`（`strace -ttt -T -f` 原始轨迹，
-第 3.7 节的 sysfs 写入归因）、`.state/bench-v21.csv`（3.9）、`.state/bench-v22.csv`（**3.10
-的交付基线全量**）、`.state/g141-{ref,cand}.txt`（examine 的 syscall 直方图与精测原始输出）、
+第 3.7 节的 sysfs 写入归因）、`.state/bench-v21.csv`（3.9）、`.state/bench-v22.csv`（3.10
+的历史交付基线）、`.state/bench-v23.csv`（**3.11 的交付基线全量**）、`.state/g141-{ref,cand}.txt`（examine 的 syscall 直方图与精测原始输出）、
 `.state/g142-{ref,cand,fat}.txt`（进程启动地板与 `lto="fat"` 对照）。
 
 ## 2. 场景定义
@@ -399,6 +400,9 @@ examine 0.86 → 1.01、reshtotal 0.84 → 1.13、rgrow 1.10 → 1.38、assemble
 
 ### 3.10 交付基线全量复测（`.state/bench-v22.csv`，最终构件 `a19bee86…`，15 轮）
 
+> 本节的读数已被 §3.11（bench-v23，交付构件 `7d8c3ac8…`）取代，保留用于对照会话摆动与
+> examine 归因的原始取证（g141/g142 只在这一轮跑过）。
+
 与 parity-v51（**551 案例 = 550 逐字节一致 + 1 KNOWN + 0 FAIL**）和 `.state/test-all-v6.log`
 全量门禁共用同一对构件：`raidman-mdadm` md5 `a19bee8676af0c7c4b93e454c17247a3`，上游侧仍是
 `/sbin/mdadm.probe`（md5 `3509e45a…`）。测量口径与 §3.9 完全相同：同机、同 loop、热缓存、
@@ -489,6 +493,52 @@ reshtotal 1.13 → 1.05、stop 1.00 → 1.50）全部在 10ms 量子的 1–3 �
 `a19bee86…` 的功能增量（POLICY `auto=` 门、读侧 O_DIRECT、`--add` 标志映射、`--grow`
 门序、真 `reopen_mddev`）只经过 examine 与 assemble 两个场景，其余按第 8 节第 6 条读作
 “同一水位”；只有 examine 因方向一致被单独取证。
+
+### 3.11 交付基线全量复测（`.state/bench-v23.csv`，最终构件 `7d8c3ac8…`，15 轮）
+
+与 parity-v56（**575 案例 = 574 逐字节一致 + 1 KNOWN + 0 FAIL**）和 `.state/test-all-v7.log`
+全量门禁共用同一对构件：`raidman-mdadm` md5 `7d8c3ac8b43e3c99e35fb0f1cf0ab30c`（sha256
+`dc46aa3482f641f210f815f08a2e458933de2a9b1d01d353f9cce71b608b466c`），上游侧仍是
+`/sbin/mdadm.probe`（md5 `3509e45a…`）。测量口径与 §3.10 完全相同：同机、同 loop、热缓存、
+每场景 RUNS=15 的同轮交替 A/B，10 场景 × 15 轮 × 2 侧 = **300 个样本全部入表**，`rc!=0`
+样本为 0、无丢弃。跑法：`.state/vm-bench-v23.sh`（scp 上传 → md5 回校 → `sudo -n` 交替执行
+→ 拉回 CSV）→ `python3 .state/bench-v21-stat.py .state/bench-v23.csv`。
+
+| 场景 | 上游 wall | 候选 wall | 比率 | 配对差 | RSS（up/cand kB 中位） | CPU s（up/cand） |
+|---|---|---|---|---|---|---|
+| create1 | 0.02 / 0.03 / 0.05 | 0.02 / 0.03 / 0.07 | 1.00 | +0.00（6/15） | 3496 / 4608 | 0.00 / 0.00 |
+| create5 | 0.04 / 0.06 / 0.10 | 0.04 / 0.06 / 0.09 | 1.00 | +0.00（7/15） | 3496 / 4628 | 0.00 / 0.00 |
+| detail | 0.42 / 0.49 / 0.53 | 0.22 / 0.27 / 0.29 | **0.55** | −0.24（0/15） | 3524 / 4540 | 0.49 / 0.27 |
+| examine | 0.79 / 0.89 / 0.93 | 0.85 / 0.94 / 1.03 | 1.06 | +0.05（14/15） | 3524 / 4344 | 0.88 / 0.96 |
+| assemble | 0.12 / 0.14 / 0.15 | 0.13 / 0.15 / 0.19 | 1.07 | +0.02（10/15） | 3392 / 4620 | 0.01 / 0.01 |
+| reshtotal | 2.80 / 3.21 / 31.31 | 2.59 / 3.40 / 37.81 | 1.06 | +0.14（9/15） | 3540 / 4640 | 0.02 / 0.02 |
+| rgrow | 0.06 / 0.08 / 0.11 | 0.08 / 0.11 / 0.15 | 1.38 | +0.03（12/15） | 3504 / 4624 | 0.01 / 0.01 |
+| monitor | 0.17 / 0.20 / 0.22 | 0.11 / 0.13 / 0.14 | **0.65** | −0.07（0/15） | 3528 / 4532 | 0.20 / 0.13 |
+| stop | 0.02 / 0.02 / 0.03 | 0.02 / 0.02 / 0.04 | 1.00 | +0.00（2/15） | 3388 / 4252 | 0.00 / 0.00 |
+| zero | 0.02 / 0.03 / 0.38 | 0.02 / 0.03 / 0.07 | 1.00 | +0.00（3/15） | 3500 / 4204 | 0.00 / 0.00 |
+
+单次成本（`per_op` 中位）：`--detail` 4.9ms → 2.7ms，`--examine` 8.9ms → 9.4ms，
+`--monitor --oneshot` 4.0ms → 2.6ms。逐场景取中位后再跨场景求范围，峰值 RSS 上游
+3276–3632 kB、候选 4152–4836 kB。
+
+判定（第 8 节第 11 条的三口径）与跟 §3.10 的逐场景对照：
+
+- **detail 0.55 / monitor 0.65 完全复现**：两轮都是 0/15 轮更慢、区间不相交、配对差
+  −0.24s / −0.07s → 仍是唯一两项真实优势。
+- **examine 仍是唯一方向一致的变慢，而且更干净**：14/15 轮更慢（上轮 11/15）、配对差
+  +0.05s、单次 8.9 → 9.4ms。本轮没碰启动路径也没碰读路径（增量全在装配/详查的边角），
+  所以沿用 §3.10 的 g141/g142 结论：读路径 syscall 少三分之一，慢在 `main()` 之前的
+  0.4–0.7ms 装载地板，不新起结论。
+- **上一版的 stop（1.50）与 zero（0.75）本轮都回到 1.00**：stop 候选更慢只有 2/15 轮、
+  zero 的上游中位从 0.04 落到 0.03——两项都是 1 个计时量子的摆动，正好示范了为什么
+  不能拿单轮中位比当回归证据（第 8 节第 11 条）。
+- `create*` 1.00、`assemble` 1.07、`rgrow` 1.38、`reshtotal` 1.06 与 v22 同水位；reshtotal 两侧
+  依旧各有极端值（up 31.31 / ca 37.81、配对差中位 +0.14s、9/15），按“同一水位 + 内核长尾”读。
+
+本轮代码增量（reshape 批次，`docs/feature-audit.md` 第 24 节）只落在错误与边角路径上：读侧
+多解析 6 列 reshape 字段、`--assemble` 失败路径补一次 `STOP_ARRAY` ioctl（`Assemble.c:1600-1601`）、
+`--detail` 对未启动阵列改走 sysfs 回退、`--incremental` 的 reshape 拒绝门。正常成功路径的
+系统调用数不变 → 表内没有任何场景出现超出量子的位移，这就是该判断的复现证据。
 
 ## 4. 分段归因：grow 调用本身有多少可压缩空间
 
@@ -634,7 +684,7 @@ ENOSPC。该次重分配是上游同样要付的必要成本（不是可优化�
 ## 6. 结论
 
 > 本节是 bench-v15 / bench-v16 轮次的结论，保留用于记录当时各项优化的成因判定；
-> 交付基线的最新读数在 §3.10（bench-v22，15 轮），两者差异已在 §3.9/§3.10 末尾逐条归因。
+> 交付基线的最新读数在 §3.11（bench-v23，15 轮），与 §3.10 的差异已在 §3.11 末尾逐场景归因。
 
 最终构件：`raidman-mdadm` md5 `ffd4b89e1ef85794d15907db75f1f127`，本地 138 个单测全绿，
 VM 全量 parity-v14 为 151 案例 = 128 PASS + 23 KNOWN + **0 FAIL**。
@@ -661,13 +711,14 @@ VM 全量 parity-v14 为 151 案例 = 128 PASS + 23 KNOWN + **0 FAIL**。
 
 ```bash
 # 交付基线（当前构件，先看这三条）
-bash .state/vm-bench-v22.sh                          # §3.10：10 场景 × 15 轮 × 2 侧，拉回 bench-v22.csv
-python3 .state/bench-v21-stat.py .state/bench-v22.csv  # 中位/区间/同轮配对差汇总（脚本接受 CSV 路径）
-bash .state/vm-parity.sh parity-v51                  # 全量 parity（本地驱动：清理 → 上传 → 跑 → 拉回）
+bash .state/vm-bench-v23.sh                          # §3.11：10 场景 × 15 轮 × 2 侧，拉回 bench-v23.csv
+python3 .state/bench-v21-stat.py .state/bench-v23.csv  # 中位/区间/同轮配对差汇总（脚本接受 CSV 路径）
+bash .state/vm-parity.sh parity-v56                  # 全量 parity（本地驱动：清理 → 上传 → 跑 → 拉回）
 bash .state/g141-run.sh                            # §3.10：examine 的 syscall 归因（两侧各跑一遍）
 bash .state/g142-run.sh                            # §3.10：启动地板（可传额外二进制做 lto 对照）
 
-# 历史轮次（结论已被 §3.10 取代，留存供归因对照）
+# 历史轮次（结论已被 §3.11 取代，留存供归因对照）
+bash .state/vm-bench-v22.sh                    # §3.10：构件 a19bee86，10 场景 × 15 轮
 bash .state/vm-bench-v21.sh                    # §3.9：构件 f53760cf，10 场景 × 15 轮
 bash .state/vm-parity-async.sh parity-v46      # 全量 parity（VM 上 detached 跑 + 本地轮询取件）
 bash .state/vm-bench-v17.sh                    # §3.8：构件 b1b87a19，10 场景 × 5 轮
@@ -754,7 +805,9 @@ python3 .state/bench-table.py .state/bench-v16b.csv  # 中位数汇总
    配对差中位、`候选更慢的轮数 / 总轮数`、两侧 `[min,max]` 是否相交，缺一条就得不出结论。
 12. **“syscall 更少”不等于“更快”，也不能拿它当反向结论**。bench-v22 的 examine 候选慢 6%，
    而 g141 数出来候选每次只用 145 个 syscall（上游 219）——两个事实共存，因为差额在
-   `execve`/`mmap`（装载 2.8MB 二进制）而不是盘 I/O。教训有两步：先按 syscall **种类**而不是
+   `execve`/`mmap`（装载 2.8MB 二进制）而不是盘 I/O。该结论在 bench-v23 上重复：方
+   向一致的变慢从 11/15 涨到 14/15、单次 8.9 → 9.4ms，而两轮之间没碰过读路径与启动
+   路径——说明它是固定偏置而不是随机摆动。教训有两步：先按 syscall **种类**而不是
    总数分类（候选 0 `ioctl` / 0 `lseek`，读路径确实更轻），再用一条无盘命令（`--version`）
    量启动地板做减法；只跑其中一步都会得出方向相反的结论。另外这类亚毫秒差值必须用
    `date +%s%N` 且**不要整除到毫秒**——§4 的 B 行就是被 `/1000000` 截断成“持平”的。

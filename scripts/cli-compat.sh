@@ -371,6 +371,24 @@ expect_case "byteorder 不得带 metadata" 2 stderr "must not set metadata type 
 expect_case "subarray 清单裁到 5 项" 2 stderr "'--update=bbl' is invalid update-subarray option" --detail /dev/md0 --update-subarray=1.0 --update=bbl
 expect_case "manage 的 update 要配 re-add" 1 stderr "--update in Manage mode only allowed with --re-add." --manage --update=devicesize /dev/md0
 expect_case "re-add 的 update 白名单" 2 stderr "only 'devicesize', 'bbl', 'no-bbl', and 'force-no-bbl' can be updated with --re-add" --manage --re-add --update=bogus /dev/md0
+# revert-reshape 是 maps.c:171-197 update_options 里的合法拼写，真正的分支在
+# super1.c:1496-1578：非法取值是解析期 exit 2，接受它才会走到装配链（root/非 root 都是
+# 退 1，前者是成员盘打不开、后者是 mdadm.c:1366 的 super-user 门）。“无在途 reshape”
+# 与 --invalid-backup 的 NOBACKUP 捷径需要盘上有 RESHAPE_ACTIVE，由 parity reshape-* 覆盖。
+expect_status "revert-reshape 解析期被接受" 1 --assemble /dev/md9 --update=revert-reshape /dev/raidman-nope-a
+expect_status "revert-reshape 可配 invalid-backup" 1 --assemble /dev/md9 --update=revert-reshape --invalid-backup /dev/raidman-nope-a
+# mdadm.c:1072-1075：第二个 --backup-file 在 getopt 循环里就被拒（exit 2），且打的是
+# 后一个 optarg；--backup-file 只有 ASSEMBLE/GROW 认，其余模式先撞 :option 模式门。
+expect_case "backup-file 重复赋值" 2 stderr "backup file already specified, rejecting /tmp/raidman-b" --assemble /dev/md9 --backup-file=/tmp/raidman-a --backup-file=/tmp/raidman-b /dev/raidman-nope-a
+expect_case "backup-file 模式门" 2 stderr ":option --backup-file not valid in create mode" --create /dev/md0 --level=raid1 --backup-file=/tmp/raidman-a /dev/raidman-nope-a /dev/raidman-nope-b
+# FreezeReshape 只挂在 ASSEMBLE/INCREMENTAL（mdadm.c:671-673），其余模式都掉到
+# 1183-1191 的 default 退 2；VM g145 的 a1-a6 六例两侧逐字一致（detail/misc 同属
+# misc mode，manage 另有名）。两个合法模式不报错，直接放行到设备阶段。
+expect_case "freeze-reshape 不在 grow 表里" 2 stderr ":option --freeze-reshape not valid in grow mode" --grow /dev/md9 --freeze-reshape
+expect_case "freeze-reshape 不在 create 表里" 2 stderr ":option --freeze-reshape not valid in create mode" --create /dev/md0 --level=raid1 --freeze-reshape /dev/raidman-nope-a /dev/raidman-nope-b
+expect_case "freeze-reshape 不在 misc 表里" 2 stderr ":option --freeze-reshape not valid in misc mode" --detail /dev/md9 --freeze-reshape
+expect_case "freeze-reshape 不在 manage 表里" 2 stderr ":option --freeze-reshape not valid in manage mode" --manage /dev/md9 --freeze-reshape
+expect_case "assemble 模式收 freeze-reshape" 2 stderr "an md device must be given in this mode" --assemble --freeze-reshape
 # VM g130 A5：-W/-F 在 mdadm.c 的 opt 表里是 no_argument，带参数在 getopt 阶段就退 2，
 # 文案由 glibc 用 argv[0] 拼（`<程序名>: option '--write-mostly' doesn't allow an argument`）。
 expect_case "manage --write-mostly 带参数" 2 stderr "option '--write-mostly' doesn't allow an argument" --manage /dev/md0 --add --write-mostly=no /dev/raidman-nope-a

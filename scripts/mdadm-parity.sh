@@ -376,6 +376,13 @@ snapshot_state_once() {
       return
     fi
   fi
+  # 成员 state 里的 blocked 是内核异步踢盘的中间态：raid1/raid5 的 remove_disk 发现
+  # 盘上还有 in-flight 引用时置 Blocked，SET_DISK_FAULTY 本身不等它（md.c:7739-7758
+  # set_disk_faulty 只做 md_error）。VM g147 六轮实测：同一形状下上游自己在 6 轮里有
+  # 5 轮立即样本是 faulty,blocked、1 轮是 faulty，而 0.1–0.3s 后两侧都收敛成 faulty；
+  # parity-v54 的 quiet-manage-fail 与 v53 的 manage-fail 就是分别被这一窗口抓到。
+  # 处理方式与 inspect-fail / manage-fail 同一惯例：立即快照只作诊断，判定用 idle 快照
+  # （见下面 capture 后的 wait_idle + snapshot_state …-idle，以及比较端的豁免）。
   {
     for field in level raid_disks chunk_size layout size component_size array_state degraded \
       sync_action metadata_version reshape_direction delta_disks new_level new_layout \
@@ -562,6 +569,14 @@ for device in devices:
         'chunksize': int.from_bytes(raw[88:92], 'little'),
         'raid_disks': int.from_bytes(raw[92:96], 'little'),
         'feature_map': feature_map,
+        # reshape 在途字段（super1.c:34-112）：revert-reshape 改写盘上超级块靠这
+        # 六项判定（Grow.c 的备份扫描、Get.c 的 Delta Devices 行都读它们）。
+        'new_level': int.from_bytes(raw[100:104], 'little'),
+        'reshape_position': int.from_bytes(raw[104:112], 'little'),
+        'delta_disks': int.from_bytes(raw[112:116], 'little', signed=True),
+        'new_layout': int.from_bytes(raw[116:120], 'little'),
+        'new_chunk': int.from_bytes(raw[120:124], 'little'),
+        'new_offset': int.from_bytes(raw[124:128], 'little', signed=True),
         'bitmap_offset': bitmap_offset,
         'bitmap': bitmap,
         'data_offset': int.from_bytes(raw[128:136], 'little'),
@@ -819,6 +834,76 @@ bump_events() {
 # 收尾的基线会抖（VM g113 实测 4 或 5），所以用例会把它钉成绝对值再比。
 set_events() {
   patch_events "$1" "$2"
+}
+
+# 把 1.2 超级块改写成“reshape 在途”的形状：feature_map@8 OR 上调用方给的额外特征位、
+# raid_disks@92、new_level@100、reshape_position@104（__u64）、delta_disks@112、
+# new_layout@116、new_chunk@120、new_offset@124（super1.c:34-112 struct mdp_superblock_1）。
+# 校验和按 calc_sb_1_csum 的同一规则重算（跳 +216 自己，(length-4)%4==2 再补尾 2 字节），
+# 与 patch_events 同构。注意 delta_disks 在 struct 里是 __u32，候选与上游都拿它做有符号
+# 判定才会出问题（super1.c:1516-1520 的 `> 0` 就是无符号比较），所以这里按补码写。
+reshape_patch() { # reshape_patch <dev> <raid> <delta> <extra_feature> <new_layout> <new_chunk>
+  python3 - "$1" "$2" "$3" "$4" "$5" "$6" <<'PY'
+import os
+import sys
+
+path = sys.argv[1]
+raid, delta, extra, new_layout, new_chunk = (int(x) for x in sys.argv[2:7])
+with open(path, 'r+b', buffering=0) as stream:
+    stream.seek(8 * 512)
+    raw = bytearray(stream.read(4096))
+    assert int.from_bytes(raw[0:4], 'little') == 0xA92B4EFC, \
+        f"{path} 在 8KiB 处没有 1.2 超级块魔数，上一轮现场没清干净"
+    raw[8:12] = ((int.from_bytes(raw[8:12], 'little') | 4 | extra) & 0xFFFFFFFF) \
+        .to_bytes(4, 'little')
+    raw[92:96] = (raid & 0xFFFFFFFF).to_bytes(4, 'little')
+    raw[100:104] = (5).to_bytes(4, 'little')          # new_level = raid5
+    raw[104:112] = (0).to_bytes(8, 'little')          # reshape_position
+    raw[112:116] = (delta & 0xFFFFFFFF).to_bytes(4, 'little')
+    raw[116:120] = (new_layout & 0xFFFFFFFF).to_bytes(4, 'little')
+    raw[120:124] = (new_chunk & 0xFFFFFFFF).to_bytes(4, 'little')
+    raw[124:128] = (0).to_bytes(4, 'little')          # new_offset
+    raw[216:220] = b'\0' * 4
+    max_dev = int.from_bytes(raw[220:224], 'little')
+    length = 256 + max_dev * 2
+    total = 0
+    for position in range(0, length - 3, 4):
+        word = 0 if position == 216 else int.from_bytes(raw[position:position + 4], 'little')
+        total += word
+    if (length - 4) % 4 == 2:
+        total += int.from_bytes(raw[length - 2:length], 'little')
+    checksum = ((total & 0xFFFFFFFF) + (total >> 32)) & 0xFFFFFFFF
+    raw[216:220] = checksum.to_bytes(4, 'little')
+    stream.seek(8 * 512)
+    stream.write(raw)
+    os.fsync(stream.fileno())
+PY
+}
+
+# 造一份“reshape 在途”的现场：一律用上游 mdadm 建 4 盘 raid5/1.2 再停阵，然后逐台
+# 改超级块，两侧起点逐字节相同（与 inc_setup 同一手法）。空壳先 ensure_md_shell 钉住，
+# 否则 create_mddev 会不会打 “fallback to creation via node” 取决于上一轮剩了什么。
+reshape_setup() { # reshape_setup <raid> <delta> <extra_feature> <new_layout> <new_chunk>
+  local dev
+  reset_members
+  "$MDADM_BIN" --create "$ARRAY" --level raid5 --raid-devices 4 --metadata 1.2 \
+    --chunk=64K --layout=left-symmetric --size 64M --assume-clean --run \
+    "${loops[@]:0:4}" >"$CURRENT_DIR/reshape-setup.log" 2>&1 || true
+  wait_idle "$ARRAY"
+  "$MDADM_BIN" --stop "$ARRAY" >/dev/null 2>&1 || true
+  clear_extra_shells
+  reset_map
+  ensure_md_shell "$ARRAY"
+  for dev in "${loops[@]:0:4}"; do
+    reshape_patch "$dev" "$1" "$2" "$3" "$4" "$5"
+  done
+}
+
+# 收尾只能拿上游 mdadm 做，两侧才共享同一个起点；候选在某些支上会真的把阵列起
+# 来（revert 捷径），留着会污染下一族。
+reshape_teardown() {
+  "$MDADM_BIN" --stop "$ARRAY" >/dev/null 2>&1 || true
+  reset_members
 }
 
 run_suite() {
@@ -1847,6 +1932,146 @@ run_suite() {
   stop_array growlin-stop
   reset_members
 
+  # ---- reshape 在途超级块的装配族（VM g143 两侧真值逐字对齐）----
+  # 只测三类不会让内核真起 reshape 的形状：
+  #   1) Assemble.c:1846-1894 的 restore 块就地 goto out（SET_ARRAY_INFO 都没发，
+  #      Grow.c:4691-4745 只在备盘尾部扫备份）；
+  #   2) Assemble.c:1186-1196 start_array 的 Need a backup file 门；
+  #   3) super1.c:1516-1523 的 revert 捷径先清掉 RESHAPE_ACTIVE 再按普通阵列启动。
+  # 反例（带着 RESHAPE_ACTIVE 交给 RUN_ARRAY）一律不测：g135 那样会把 VM 打成内核 hang。
+  # S 族：缩容途中（sb->raid_disks=3 是新值，getinfo_super1 按 delta<0 抬回 4，
+  # super1.c:1135-1152），critical section 在盘尾，old_disks==cnt 使扫描一轮都不跑。
+  reshape_setup 3 -1 0 1 64
+  capture res-shrink-plain "$ARRAY" --assemble "$ARRAY" "${loops[@]:0:4}"
+  save_super res-shrink-plain "${loops[@]:0:4}"
+  reshape_teardown
+
+  # -vv 才打得出的 Grow_restart 播报族（“has an active reshape - checking …”、
+  # “Failed to find backup of critical section”）。
+  reshape_setup 3 -1 0 1 64
+  capture res-shrink-verbose "$ARRAY" --assemble -vv "$ARRAY" "${loops[@]:0:4}"
+  save_super res-shrink-verbose "${loops[@]:0:4}"
+  reshape_teardown
+
+  # --invalid-backup 只抹 Grow_restart 失败带来的 err（Assemble.c:1891-1893）：错误
+  # 消失后装配继续往下走，落到 start_array 的备份门上（Assemble.c:1186-1196）。这里
+  # 不带 --update，所以只有两行，没有那句 revert 补句（VM g143 s3 真值）。
+  reshape_setup 3 -1 0 1 64
+  capture res-shrink-invalid "$ARRAY" --assemble --invalid-backup "$ARRAY" "${loops[@]:0:4}"
+  save_super res-shrink-invalid "${loops[@]:0:4}"
+  reshape_teardown
+
+  # --update=revert-reshape 的普通支（super1.c:1526-1578）：delta<0 时不能走捷径，
+  # 盘上改成 new_* 换向后的布局，再卡在备份门上。
+  reshape_setup 3 -1 0 1 64
+  capture res-shrink-revert "$ARRAY" --assemble --update=revert-reshape "$ARRAY" "${loops[@]:0:4}"
+  save_super res-shrink-revert "${loops[@]:0:4}"
+  reshape_teardown
+
+  # delta_disks 是 __u32（super1.c:45），所以 delta=-1 也过 `> 0` 门——这一支盘上
+  # 写成 fm=0 / raid_disks 抬回新值且不换 layout、chunk（VM g143 s5 真值：会真的起阵）。
+  reshape_setup 3 -1 0 1 64
+  capture res-shrink-revert-invalid "$ARRAY" --assemble --update=revert-reshape \
+    --invalid-backup "$ARRAY" "${loops[@]:0:4}"
+  wait_idle "$ARRAY"
+  snapshot_state res-shrink-revert-invalid-idle "$ARRAY"
+  save_super res-shrink-revert-invalid "${loops[@]:0:4}"
+  reshape_teardown
+
+  # 给了 --backup-file 但文件不存在：只报一句 inaccessible，且不再补
+  # “Possibly you needed to specify the --backup-file”（Assemble.c:4733-4741）。
+  reshape_setup 3 -1 0 1 64
+  capture res-shrink-backupfile "$ARRAY" --assemble \
+    --backup-file="$SUITE_TMP/no-such-backup" "$ARRAY" "${loops[@]:0:4}"
+  save_super res-shrink-backupfile "${loops[@]:0:4}"
+  reshape_teardown
+
+  # G 族：扩容途中（sb->raid_disks=4 已是新值）。old_disks=4 时扫槽位 3 那一台备盘，
+  # -vv 能看到唯一一句 “No backup metadata on device-3”。
+  reshape_setup 4 1 0 1 64
+  capture res-expand-plain "$ARRAY" --assemble "$ARRAY" "${loops[@]:0:4}"
+  save_super res-expand-plain "${loops[@]:0:4}"
+  reshape_teardown
+
+  reshape_setup 4 1 0 1 64
+  capture res-expand-verbose "$ARRAY" --assemble -vv "$ARRAY" "${loops[@]:0:4}"
+  save_super res-expand-verbose "${loops[@]:0:4}"
+  reshape_teardown
+
+  reshape_setup 4 1 0 1 64
+  capture res-expand-revert "$ARRAY" --assemble --update=revert-reshape "$ARRAY" "${loops[@]:0:4}"
+  save_super res-expand-revert "${loops[@]:0:4}"
+  reshape_teardown
+
+  # delta>0 且位还开着 → NOBACKUP 捷径把超级块清成普通阵列，装配真的会启动。
+  reshape_setup 4 1 0 1 64
+  capture res-expand-revert-invalid "$ARRAY" --assemble --update=revert-reshape \
+    --invalid-backup "$ARRAY" "${loops[@]:0:4}"
+  wait_idle "$ARRAY"
+  snapshot_state res-expand-revert-invalid-idle "$ARRAY"
+  capture res-expand-revert-invalid-detail "$ARRAY" --detail "$ARRAY"
+  save_super res-expand-revert-invalid "${loops[@]:0:4}"
+  reshape_teardown
+
+  # B 族：只换 layout/chunk（delta==0）。带 BACKWARDS 位（32）时 super1.c:1516 的
+  # 捷径不适用，落普通反转支，RESHAPE_ACTIVE 位还在 -> 卡在 start_array 的备份门上，
+  # 三行（第三行是 --update=revert-reshape 的补句）；不带 BACKWARDS 时 delta==0 也过
+  # 捷径，位被清成普通阵列，装配真的会启动（VM g143 b1/b3 真值）。
+  reshape_setup 4 0 32 1 64
+  capture res-back-revert-invalid "$ARRAY" --assemble --update=revert-reshape \
+    --invalid-backup "$ARRAY" "${loops[@]:0:4}"
+  save_super res-back-revert-invalid "${loops[@]:0:4}"
+  reshape_teardown
+
+  reshape_setup 4 0 32 1 64
+  capture res-back-revert "$ARRAY" --assemble --update=revert-reshape "$ARRAY" "${loops[@]:0:4}"
+  save_super res-back-revert "${loops[@]:0:4}"
+  reshape_teardown
+
+  reshape_setup 4 0 0 1 64
+  capture res-nooffset-revert-invalid "$ARRAY" --assemble --update=revert-reshape \
+    --invalid-backup "$ARRAY" "${loops[@]:0:4}"
+  wait_idle "$ARRAY"
+  snapshot_state res-nooffset-revert-invalid-idle "$ARRAY"
+  capture res-nooffset-revert-invalid-detail "$ARRAY" --detail "$ARRAY"
+  save_super res-nooffset-revert-invalid "${loops[@]:0:4}"
+  reshape_teardown
+
+  # 纯读侧：在途 reshape 的超级块必须改变 --examine/--query 的文本（Get.c 的
+  # Reshape pos'n / Delta Devices / New Layout / New Chunksize 四段）。
+  reshape_setup 4 1 0 1 64
+  capture res-examine "$ARRAY" --examine "${loops[0]}"
+  cross_examine res-examine "$OTHER_BIN" "${loops[0]}"
+  capture res-query "$ARRAY" --query "${loops[0]}"
+  reshape_teardown
+
+  # F 族：--freeze-reshape 在 1.x 上是死参数（VM g145）。c->freeze_reshape 只有一个
+  # 消费者——Assemble.c:1200-1202 递给 Grow_continue 的那个入参，而那一支必须先让
+  # Grow_restart 成功（Assemble.c:1893 失败就 goto out）；能到的形状里上游的输出与
+  # 不带该旗标逐字相同（与上面的 res-shrink-* 互为对照）。
+  reshape_setup 3 -1 0 1 64
+  capture res-frz-plain "$ARRAY" --assemble --freeze-reshape "$ARRAY" "${loops[@]:0:4}"
+  save_super res-frz-plain "${loops[@]:0:4}"
+  reshape_teardown
+
+  reshape_setup 3 -1 0 1 64
+  capture res-frz-invalid "$ARRAY" --assemble --freeze-reshape --invalid-backup \
+    "$ARRAY" "${loops[@]:0:4}"
+  save_super res-frz-invalid "${loops[@]:0:4}"
+  reshape_teardown
+
+  # I 族：逐台 --incremental 到第四台才过 enough()（Incremental.c:518-525），然后
+  # 撞上 Incremental.c:551-556 的 reshape 拒绝门：两行文案 + rc1，而且 out:（630-640）
+  # 只 close，没有 STOP_ARRAY 回滚，阵列留在 inactive 四盘（VM g146 真值）。
+  reshape_setup 3 -1 0 1 64
+  capture incres-a "$ARRAY" --incremental "${loops[0]}"
+  capture incres-b "$ARRAY" --incremental "${loops[1]}"
+  capture incres-c "$ARRAY" --incremental "${loops[2]}"
+  capture incres-d "$ARRAY" --incremental --freeze-reshape "${loops[3]}"
+  capture incres-detail "$ARRAY" --detail "$ARRAY"
+  save_super incres-d "${loops[@]:0:4}"
+  reshape_teardown
+
   create_array lifecycle-base raid1 2
   capture query-active "$ARRAY" --query "$ARRAY"
   capture wait "$ARRAY" --wait "$ARRAY"
@@ -1880,6 +2105,11 @@ run_suite() {
   wait_idle "$ARRAY"
   capture quiet-brief "$ARRAY" --detail --brief --verbose --quiet "$ARRAY"
   capture quiet-manage-fail "$ARRAY" --quiet --manage "$ARRAY" --fail "${loops[1]}"
+  # VM g147：--fail 返回瞬间上游自己也会拍到 faulty,blocked（6 轮里 5 轮），两侧谁
+  # 被拍到取决于时序而不是语义。跟 inspect-fail / manage-fail 同一惯例：等 sync_action
+  # 回 idle 后再拍一张作为判定用，立即那张只留作诊断。
+  wait_idle "$ARRAY"
+  snapshot_state quiet-manage-fail-idle "$ARRAY"
   capture quiet-stop "$ARRAY" --quiet --stop "$ARRAY"
   save_super quiet "${loops[@]:0:2}"
   reset_members
@@ -2543,7 +2773,7 @@ for exit_path in sorted(ref_dir.glob('*.exit')):
             if left != right:
                 issues.append('asynchronous immediate state; idle state used')
             continue
-        if suffix == 'state' and case in {'inspect-fail', 'manage-fail'} and \
+        if suffix == 'state' and case in {'inspect-fail', 'manage-fail', 'quiet-manage-fail'} and \
                 (ref_dir / f'{case}-idle.state').exists() and \
                 (report / 'candidate' / f'{case}-idle.state').exists():
             # SET_DISK_FAULTY 返回后内核可能仍处于 write-pending/blocked 瞬态。

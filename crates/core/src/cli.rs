@@ -800,6 +800,9 @@ impl MdCommand {
         // （mdadm.c:485-512/546-572/985-994），候选的等价检查也必须先于“暂不支持”
         // 判定，否则 `--create -k ppl --level=bogus` 会先报后端限制。
         self.validate_size_options()?;
+        // mdadm.c:1072-1075：--backup-file 的重复赋值发生在 getopt 循环里（只有
+        // ASSEMBLE/GROW 能走到这一支），比模式分派与后面的兼性门都早。
+        self.validate_backup_file_repeat()?;
         self.validate_level()?;
         self.validate_layout()?;
         self.validate_action()?;
@@ -1156,6 +1159,24 @@ impl MdCommand {
         Ok(())
     }
 
+    /// mdadm.c:1070-1077 的 `case O(ASSEMBLE, BackupFile)/case O(GROW, BackupFile)`：
+    /// 第二个 --backup-file 在 getopt 循环里就被拒（exit 2），后面那个取值原样进
+    /// “rejecting %s”。其它模式的 --backup-file 先被 :option ... not valid in X mode
+    /// 拦下（mdadm.c:1182），所以这一支只在 ASSEMBLE/GROW 里跑。
+    fn validate_backup_file_repeat(&self) -> Result<()> {
+        if !matches!(self.mode, Some(Mode::Assemble | Mode::Grow)) {
+            return Ok(());
+        }
+        let values = self.options("--backup-file");
+        if let Some(second) = values.get(1) {
+            return Err(RaidError::Command {
+                code: 2,
+                stderr: format!("mdadm: backup file already specified, rejecting {second}\n"),
+            });
+        }
+        Ok(())
+    }
+
     /// mdadm.c:1366-1371：只有 MISC 的 `--examine`（devmode=='E'）和 MONITOR 的
     /// `spare_sharing == 0`（`-1/--oneshot` 或 `--no-sharing` 才能满足）允许非 root 走到
     /// 分派，其余一律 “must be super-user to perform this action” 退 1。这道门排在
@@ -1168,7 +1189,9 @@ impl MdCommand {
         // mdadm.c:1293-1296：MANAGE/GROW 在同一个 devname 块里就 open_mddev()，打不开直接
         // exit(1)，比 1366 的门更早（VM g67 普通用户轮实测：`--grow /dev/md4
         // --bitmap=internal` 上游给 “error opening /dev/md4: No such file or directory”）。
-        // 放在只有非 root 才会走到的分支里，root 下仍然由 native 的同名检查报同一句。
+        // 放在只有非 root 才会走到的分支里，root 下仍然由 native 的同名检查报同一句：
+        // 上游的 :option --update not valid in grow mode（mdadm.c:1182）在 getopt 循环
+        // 里，比 1293 更早，所以这道 open 不能下移到 validate() 的更前面。
         if matches!(self.mode, Some(Mode::Manage | Mode::Grow)) {
             if let Some(devname) = self.devices.first() {
                 if let Some(error) = md_open_error(std::path::Path::new(devname)) {

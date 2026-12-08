@@ -80,19 +80,19 @@ RAIDman 用 Rust 和 TypeScript 实现 Linux 软件 RAID（md）的日常管理�
 | 模式 | 状态 | 当前范围与限制 |
 |---|---|---|
 | `--create` | 已实现但受限 | 持久阵列支持 `--metadata=0.90/1.0/1.1/1.2`（默认 1.2，接受 `1.20`/`0.9`/`0.90` 写法）；支持成员/spare、chunk/layout、size、成员标志、分区成员、干跑、初始同步，以及 `Create.c:849-881` 的四条盘检告警（ext2/reiser/旧超级块/分区表）；external（imsm/ddf）明确拒绝 |
-| `--assemble` | 已实现 | 装配 0.90 与 1.x 超级块；支持显式分区路径、`--scan`、`--force`、`--test`、`--uuid`/`--name`/`--super-minor` 筛选、`-b <路径>` 外部位图、`--update=<子动作>` 超级块修缀、`--no-degraded`、`--auto`；不装配 `--build` 的无元数据阵列；`--freeze-reshape`/`--invalid-backup` 只对齐了解析期与模式门，尚未接入 reshape 续跑语义（见 `docs/feature-audit.md` 7.2） |
+| `--assemble` | 已实现 | 装配 0.90 与 1.x 超级块；支持显式分区路径、`--scan`、`--force`、`--test`、`--uuid`/`--name`/`--super-minor` 筛选、`-b <路径>` 外部位图、`--update=<子动作>` 超级块修缀、`--no-degraded`、`--auto`；不装配 `--build` 的无元数据阵列；在途 reshape 的判定链本轮已按上游落码：`Grow_restart()` 的盘尾备份扫描（`Grow.c:4683-4825`）、`start_array()` 的 `Need a backup file to complete reshape of this array.`（`Assemble.c:1186-1196`）、`--invalid-backup` 的两处消费（`Assemble.c:700-705`/`1876-1880`）与失败路径的 `STOP_ARRAY` 回滚（`Assemble.c:1600-1601`）；`--freeze-reshape` 按 `mdadm.c:671-674` 只挂 ASSEMBLE/INCREMENTAL，且上游两个读者都在 `Grow_continue()` 入参上（`Assemble.c:1200-1202`/`2183-2184`），可到达形状加不加它逐字相同——真缺口是 `Grow_continue()` 的 fd 继承续做，取证见 `docs/feature-audit.md` 第 24 节 |
 | `--build` | 已实现但受限 | 使用内核无持久元数据数组信息；`--bitmap=<路径>` 按上游 Build.c 有效（内部/clustered 位图与 `--build` 互斥），停止后不能通过 `--assemble` 恢复 |
 | `--examine` | 已实现 | 解析 0.90 与 1.x（含强制布局 `-e`/`-X`）；支持单设备多参数、`--scan`、`--export`、`--brief`；`--examine-bitmap` 与 `--examine-badblocks` 按上游 `O_DIRECT` 读法实现 |
 | `--detail` | 已实现 | 输出阵列几何、UUID、成员、同步/reshape 状态；支持 `--scan`（按 `/run/mdadm/map` 取名）、`--export`、`--brief` 与 0–4 健康退出码；`--detail-platform` 明确拒绝（需 IMSM/BIOS RAID 固件接口） |
 | `--manage` | 已实现 | 支持 add/add-spare、remove、fail、re-add、replace、readonly/run/stop 和 write-mostly/failfast；`--test` 不是干跑（上游只在无成员动作落地时退 2），元数据更新按成员超级块版本（1.x/0.90）分派，活动成员必须先 fail 再 remove |
-| `--grow` | 已实现但受限 | 仅持久阵列；支持 RAID4/5/6 同级别形状迁移、RAID4↔RAID5、RAID5→RAID6、RAID1/4/5/6/10 组件扩容、`--array-size`、`--bitmap=internal\|<路径>\|none`；形状迁移强制检查点与 `--backup-file`，不支持减少 raid-devices，也不支持 RAID0/linear 的组件容量变更 |
+| `--grow` | 已实现但受限 | 仅持久阵列；支持 RAID4/5/6 同级别形状迁移、RAID4↔RAID5、RAID5→RAID6、RAID1/4/5/6/10 组件扩容、`--array-size`、`--bitmap=internal\|<路径>\|none`；RAID1 的 `--raid-devices` 增减走 `Grow.c:3229-3280` 的 `backup_blocks == 0` 捷径（含 spare 预算文案，两头方向均实测对齐），linear 的 `--grow --add` 按 `Grow.c:98-272` `Grow_Add_device` 落码（其 `--size` 同上游报 `Cannot set device size … Invalid argument`）；形状迁移强制检查点与 `--backup-file`，不支持减少 raid-devices 的奇偶级别 reshape（`grow-shrink`）与 RAID0 的容量变更；两道 no-change 门（`mdadm.c:1647` 的 `no changes to --grow` 与 `Grow.c:2171` 的 `no change requested`）、级别/布局/位图互斥门按上游文案分开（取证见 `docs/feature-audit.md` 第 20、24 节） |
 | `--stop` | 已实现 | 通过 `STOP_ARRAY` ioctl 停止指定活动阵列，多设备逐个分派与命名阵列（`/dev/md/<name>`）同样适用 |
 | `--wait` / `--wait-clean` | 已实现 | 等待 `sync_action` 回到 idle/none，最长 600 秒；`--wait-clean` 对内部元数据按上游（`util.c` 的 `wait_clean` 只处理 external）立即退 0，且支持 `--scan` |
 | `--action` | 已实现 | 上游白名单 `idle`/`frozen`/`check`/`repair`（`mdadm.c:987-995`），其余报 `action must be one of idle, frozen, check, repair` 退 2；多设备逐个通过 sysfs `sync_action` 执行 |
 | `--zero-superblock` | 已实现 | 清除 0.90 与 1.x 各自的超级块位置；非 md 成员报 `Unrecognised md component device`；`--force` 对无超级块设备按上游同位置（默认 offset 8）清零；打开方式与上游一致为普通读写，成员仍被 dm/loop 持有（如 kpartx 映射）时不阻断 |
 | `--dump` / `--restore` | 已实现 | 按 `Dump.c` 把超级块（含位图超级块）转储为文本、从文本还原；还原前的字段与路径门同上游 |
-| `--monitor` | 已实现但受限 | oneshot/daemon 轮询 `/proc/mdstat`：TestMessage、Fail、RebuildStarted、Rebuild 百分比、DeviceDisappeared、SpareActive、MoveSpare；显式设备预 open 与上游一致（打不开打印 error opening 并跳过）；支持 `--scan` 自动纳管、`--delay`/`--increment`、`--pid-file`、`--daemonise`、`--no-sharing` 与 `autorebuild.pid` 共享；邮件与上游一致经 `/usr/sbin/sendmail -t` 真实投递，`--mail` 回退配置 `MAILADDR`，From 取 `MAILFROM`；`--program`/`--syslog` 正常执行；`MONITORDELAY` 与 `ARRAY` 段的 `spare-disks=`/`spare-group=` 已解析，并按 `Monitor.c:1167-1232` 执行跳阵列备用盘迁移（`--oneshot`/`--no-sharing` 同上游会关闭）；仅剩 `devid_policy()` 的 POLICY 域未参与判定 |
-| `--incremental` | 已实现 | 按 `Incremental.c:49-644` 复刻整条链：前置门（块设备判定、`dev_open`、容器/foreign 判据）、conf 的 `DEVICE`/`AUTO`/`ARRAY` 匹配、trustworthy 四态与 `--homehost`/`--prefer` 取名、`/run/mdadm/map` 锁与 5a 建阵 / 5b 校验加盘、`count_active` + `enough` 的启动判定、`--export` 三行与退出码；`--incremental --scan` 按 map 遍历、`--incremental --fail` 走 `IncrementalRemove()` 的两道门；external 容器子阵列分支与 `disk_policy()` 的策略判定仍明确不在范围 |
+| `--monitor` | 已实现但受限 | oneshot/daemon 轮询 `/proc/mdstat`：TestMessage、Fail、RebuildStarted、Rebuild 百分比、DeviceDisappeared、SpareActive、MoveSpare；显式设备预 open 与上游一致（打不开打印 error opening 并跳过）；支持 `--scan` 自动纳管、`--delay`/`--increment`、`--pid-file`、`--daemonise`、`--no-sharing` 与 `autorebuild.pid` 共享；邮件与上游一致经 `/usr/sbin/sendmail -t` 真实投递，`--mail` 回退配置 `MAILADDR`，From 取 `MAILFROM`；`--program`/`--syslog` 正常执行；`MONITORDELAY` 与 `ARRAY` 段的 `spare-disks=`/`spare-group=` 已解析，并按 `Monitor.c:1167-1232` 执行跳阵列备用盘迁移（`--oneshot`/`--no-sharing` 同上游会关闭）；仅剩 `devid_policy()` 的 `domain=` 域（`pol_domain` → `Monitor.c:1089-1094` 的 `domain_test()`）未参与判定，`auto=` 已接 |
+| `--incremental` | 已实现 | 按 `Incremental.c:49-644` 复刻整条链：前置门（块设备判定、`dev_open`、容器/foreign 判据）、conf 的 `DEVICE`/`AUTO`/`ARRAY` 匹配、trustworthy 四态与 `--homehost`/`--prefer` 取名、`/run/mdadm/map` 锁与 5a 建阵 / 5b 校验加盘、`count_active` + `enough` 的启动判定、`--export` 三行与退出码；`--incremental --scan` 按 map 遍历、`--incremental --fail` 走 `IncrementalRemove()` 的两道门；external 容器子阵列分支与 `POLICY` 的 `domain=`/`action=` 仍明确不在范围（`auto=` 已按 `policy.c:365-380` 接入 `conf_test_metadata`，见 `docs/feature-audit.md` 第 13 节） |
 | `--query` | 已实现 | 区分活动阵列/未启动超级块成员/非 md 设备，0.90 补 `device N in M device` 行；对未激活 md 节点报 `does not appear to be active.` 退 1，而上游在无 level 的空壳上会先命中 `maps.c:213` 的 `map_num_s` 断言崩溃（`PARITY-UPSTREAM-BUG`，不复制崩溃行为） |
 | `--auto-detect` | 已实现 | 上游 `mdadm.c:225-226` 把模式强制切成 AUTODETECT 且 `mode_help[AUTODETECT] == NULL`，因此除模式无关选项外都落回“not valid in auto-detect mode”与通用帮助；候选逐条复刻该门 |
 | `--misc` | 已实现 | 解析并派发上游 MISC 家族（`--run`/`--readonly`/`--readwrite`/`--auto-detect` 等动作必须写在设备名前），多设备逐台处理；`--detail-platform` 仍明确拒绝 |
@@ -140,7 +140,7 @@ RAIDman 用 Rust 和 TypeScript 实现 Linux 软件 RAID（md）的日常管理�
 | `--config` | 已实现 | 读取 `--config` 指定文件或默认的 `/etc/mdadm.conf`、`/etc/mdadm/mdadm.conf`：`MAILADDR`/`MAILFROM`/`PROGRAM`/`MONITORDELAY` 回退，`DEVICE` 行（含 `partitions`/`containers`/`mappaths`）决定扫描集，`ARRAY … devices=` 并入候选清单，`CREATE` 行的 owner/group/mode/names/bbl/auto-* 参与节点创建，`AUTO` 行参与设备名合法性门，`POLICY`/`PART-POLICY` 行由 `--udev-rules` 消费（未知键逐词告警）；`HOMECLUSTER` 仍不解析 | 
 | `--super-minor`、`--homehost`、`--prefer` | 已实现 | super-minor 在解析期校验语法并参与 0.90 装配筛选与 `--update=super-minor`；`--homehost` 按 `mdadm.c:1329-1341` 归一（含 `<ignore>`/`<system>`）并影响 super1 名称前缀与 `name_matches`；`--prefer` 提供别名路径优先序 |
 | `--nodes`、`--homecluster` | 未实现 | 明确拒绝（cluster-md 需 DLM 锁管基础设施） |
-| `--update` | 已实现但受限 | 仅 assemble/incremental 模式（其他模式按上游报 “not valid in … mode”）；1.x 与 0.90 各自的 `uuid`/`name`/`homehost`/`super-minor`/`resync`/`nopdl`/`summaries`/`metadata`/`byteorder` 已按 `update_super1()`/`update_super0()` 落码，`revert-reshape`/`nodes` 仍报缺口 |
+| `--update` | 已实现但受限 | 仅 assemble/incremental 模式（其他模式按上游报 “not valid in … mode”）；1.x 与 0.90 各自的 `uuid`/`name`/`homehost`/`super-minor`/`resync`/`nopdl`/`summaries`/`metadata`/`byteorder` 已按 `update_super1()`/`update_super0()` 落码；`revert-reshape` 两支也已复刻（`super1.c:1496-1578`，含 `--invalid-backup` 捷径与 `delta_disks` 的 `__u32` 无符号比较），只剩 cluster 专用的 `nodes`/`home-cluster` 报缺口 |
 | `--member`、`--slot` | 不适用 | 上游 4.3 本身也没有这两个选项（实测同为 `unrecognized option`），候选同样在解析期拒绝 |
 | `--consistency-policy`、`--parity` | 部分实现 | `--parity` 是 `--layout` 的上游别名；`--consistency-policy` 只在 external 路径生效，与 `--create` 组合明确拒绝 |
 | `--array-size` | 已实现但受限 | `--grow --array-size=<值>` 写 sysfs `array_size`，只调整上层呈现容量；按上游 Parse.c 解析 KiB 与 `k/m/g`、`s`（512B 扇区）、十六进制，`max` 写内核 `default`，`0`/`min`/非法后缀按上游文案退出码 2；超上限报 `--array-size setting is too large.`；与级别、形状、`--size`、新增设备组合仍拒绝 |
@@ -157,18 +157,18 @@ RAIDman 用 Rust 和 TypeScript 实现 Linux 软件 RAID（md）的日常管理�
 
 | Marker | 边界与处理 |
 |---|---|
-| `PARITY-GROW-SHRINK` | 减少 raid-devices 的 RAID6→RAID5 未纳入支持范围；parity-v51 唯一命中的已知边界（`grow-shrink`） |
+| `PARITY-GROW-SHRINK` | 减少 raid-devices 的 RAID6→RAID5 未纳入支持范围；parity-v56 唯一命中的已知边界（`grow-shrink`） |
 | `PARITY-KERNEL-RESHAPE-LEAK` | 该内核 md/raid5 reshape 路径存在 `recovery_active` 泄漏死锁（见下），真实 mdadm 与候选均会命中，非实现差异；不参与逐案例判定 |
-| `PARITY-UPSTREAM-BUG` | 为 `query-inactive` 登记，但 parity-v51 已无案例命中：当前 harness 复位后 `--stop` 会把节点一并删除，两侧都是 `cannot open /dev/md124: No such file or directory`、逐字节一致。它记录的上游崩溃仍然真实、仍然有意不复制：面对节点存在但 level 无值的 md 空壳，上游 `--query` 会把 `sysfs_read` 读不到的级别折成 `UnSet`，再在 `maps.c:213` 的 `map_num_s` 断言上崩溃退出 134（parity-v41 实测），候选输出 `does not appear to be active.` 退 1 |
-| `PARITY-FORMAT`、`PARITY-MISC`、`PARITY-TEST-EXTENSION` | 脚本仍保留分类，但 parity-v51 已无案例命中：帮助与提示文案已逐字对齐（`crates/core/src/help.rs`）、`--misc` 家族与 `--test` 返回码都与上游一致；并从 parity-v40 起，未登记的格式差异不再静默放行，而是直接计为 FAIL |
+| `PARITY-UPSTREAM-BUG` | 为 `query-inactive` 登记，但 parity-v56 已无案例命中：当前 harness 复位后 `--stop` 会把节点一并删除，两侧都是 `cannot open /dev/md124: No such file or directory`、逐字节一致。它记录的上游崩溃仍然真实、仍然有意不复制：面对节点存在但 level 无值的 md 空壳，上游 `--query` 会把 `sysfs_read` 读不到的级别折成 `UnSet`，再在 `maps.c:213` 的 `map_num_s` 断言上崩溃退出 134（parity-v41 实测），候选输出 `does not appear to be active.` 退 1 |
+| `PARITY-FORMAT`、`PARITY-MISC`、`PARITY-TEST-EXTENSION` | 脚本仍保留分类，但 parity-v56 已无案例命中：帮助与提示文案已逐字对齐（`crates/core/src/help.rs`）、`--misc` 家族与 `--test` 返回码都与上游一致；并从 parity-v40 起，未登记的格式差异不再静默放行，而是直接计为 FAIL |
 
 #### 最终运行时验证结果
 
 最终验证使用 `raidman-native`（Linux `7.0.0-44-generic`）真实 loop 设备和上述 Ubuntu 上游版本。`scripts/mdadm-parity.sh` 对同一组设备分别执行两套实现，并保存 stdout/stderr、退出码、sysfs 快照、稳定超级块字段和跨实现 Examine 结果。
 
-- 完整套件（最终二进制 md5 `a19bee86…`，parity-v51，同机部署后 md5 回校）：**551 个案例，0 个失败，0 个未分类格式差异**；其中 550 个逐字节一致，只有 `grow-shrink` 命中一个已知边界（翻绿过程逐轮记录在 `docs/feature-audit.md` 第 4 节）。套件从 parity-v14 的 151 案例扩充到 parity-v46 的 414（新增位图全链、元数据 0.90/1.0/1.1、命名阵列、`--dump`/`--restore`、配置解析告警族、解析期语法门、create 的盘检用例族、`--incremental` 整链（含 `--incremental --scan`/`--fail`）与 POLICY 行→`--udev-rules` 生成器（`policy.c:479-928`，9 例））；v46 → v51 在不删旧例的前提下再加 137 个：POLICY 消费端的 `auto=` 门（`incpol-*`/`scanpol-*`，24）、读侧不校超级块校验和（`csum*`，33）、`--force` 装配语义（`force-*`，28）、`--grow` 门序与 RAID1 捷径/linear `--add`（`grow*`，35）、`--stop` 的独占访问门（`stopbusy-*`，8）、事件容忍度文案（`marg-*`，4）、`--add` 的位区抄写（`addbm-*`，3）。
+- 完整套件（最终二进制 md5 `7d8c3ac8…`，parity-v56，同机部署后 md5 回校）：**575 个案例，0 个失败，0 个未分类格式差异**；其中 574 个逐字节一致，只有 `grow-shrink` 命中一个已知边界（翻绿过程逐轮记录在 `docs/feature-audit.md` 第 4、24 节）。套件从 parity-v14 的 151 案例扩充到 parity-v46 的 414（新增位图全链、元数据 0.90/1.0/1.1、命名阵列、`--dump`/`--restore`、配置解析告警族、解析期语法门、create 的盘检用例族、`--incremental` 整链（含 `--incremental --scan`/`--fail`）与 POLICY 行→`--udev-rules` 生成器（`policy.c:479-928`，9 例））；v46 → v51 → v56 在不删旧例的前提下再加 161 个：POLICY 消费端的 `auto=` 门（`incpol-*`/`scanpol-*`，24）、读侧不校超级块校验和（`csum*`，33）、`--force` 装配语义（`force-*`，30）、`--grow` 门序与 RAID1 捷径/linear `--add`（`grow*`，61。本轮按家族统计的条数含每场景的 `.state`/`.super` 快照行，因此不叠加）、`--stop` 的独占访问门（`stopbusy-*`，8）、事件容忍度文案（`marg-*`，4）、`--add` 的位区抄写（`addbm-*`，3），以及 v51 → v56 的全部增量——手工造的在途 reshape 形状（`res-*`/`incres-*`，24：`Grow_restart()` 盘尾备份扫描、`Need a backup file` 门、revert 两支与 `--incremental` 拒绝）。
 - RAID5 三成员扩至四成员 200 轮无跟踪压力测试（当前二进制 `2dadd47e…`）：候选在第 38 轮、纯上游 mdadm（含 Ubuntu systemd grow-continue monitor）在同一套 200 轮测试的第 194 轮，均命中完全相同签名：`sync_completed=66560/131072`、`reshape_position=199680`，`md124_reshape` 内核线程永久阻塞于 `md_do_sync+0xdc6`（等待 `recovery_wait`），`stop_sync_thread`/`mdadm --stop` 随之挂死，仅能重启解除；bpftrace 已捕获 `md_done_sync` 对 `recovery_active` 的 `UNDERFLOW blocks=8` 泄漏瞬间。结论：这是该内核（Linux `7.0.0-44-generic`）md/raid5 reshape 的既有缺陷，与兼容实现无关（上游同签名复现，现场日志 `.state/stress200-2dadd47e-candidate38.log`、`.state/stress200-ref-upstream194.log`）；生产上对长 reshape 应保留检查点并监控 `sync_completed` 停滞，命中后只能重启恢复，待内核修复后复验。早前 11-29 旧二进制 `17b79346…` 的 50/50 交叉压力测试（每组 50 轮）全部以 `events=17`、`resync_offset=MaxSector` 完成，未遗留阵列或 loop 设备。
-- 验证二进制：parity-v51 全量重跑、效率基准（bench-v22）与全量门禁的共同构件为 `raidman-mdadm` md5 `a19bee8676af0c7c4b93e454c17247a3` / sha256 `d7ddc7e5dbe6ac3e1fcd0c7f290575ca2eb6c0b9ceee32448d05edc4166d6da1`（高级 CLI `raidman` 为 md5 `9e5b58fa8c3d1ffd1230ef5725f1b8f4` / sha256 `f1da58cdf3274536445108bb8a85e06b4677d3d9029cc65d579389d72012a543`）；该次 `scripts/test-all.sh` 退出码 0（`.state/test-all-v6.log`，重跑报 `Finished … in 0.09s` 即未重编、构件哈希不变）：251 个 core 单测 + 6 个 server 单测、177 项 CLI 契约（root 与非 root 各跑一遍，同为 177）、4 项错误提示契约、45 项 API E2E、前端 6 文件 19 例 vitest，`cargo build --release` 零告警。历史构件：parity-v46 / bench-v21 为 md5 `f53760cfe2dcba37e8c7bea19d5767ea`（sha256 `895bf48a…`）；parity-v41 为 md5 `786acf5c7cedbd305d73a6ccc1fd379c`（sha256 `bdbbb4bd…`）；parity-v33 为 md5 `b1b87a192041631281105eb6889b484f`；再往前 parity-v14 的 `ffd4b89e1ef85794d15907db75f1f127`（sha256 `c42aa439…`）、`f9b29c5b…`、`3b5dc954…`（输出对齐与 `--quiet`）、`9a6eca0d…`（检查点单次原子写）、`2dadd47e…`（200 轮压力）、`17b79346…`（50/50 交叉压力）。
+- 验证二进制：parity-v56 全量重跑、效率基准（bench-v23）与全量门禁的共同构件为 `raidman-mdadm` md5 `7d8c3ac8b43e3c99e35fb0f1cf0ab30c` / sha256 `dc46aa3482f641f210f815f08a2e458933de2a9b1d01d353f9cce71b608b466c`（高级 CLI `raidman` 为 md5 `000f5cbe383682bdc614e4b4eb078d2d` / sha256 `e5bb5c7f3eda3081744fbc2ce295dff8fc267a215da3e2b7ec8fa490a35d545c`），上游侧仍是 mdadm 4.3 的只读副本 `/sbin/mdadm.probe`（md5 `3509e45a…`）；全量门禁 `scripts/test-all.sh` 退出码 0（`.state/test-all-v7.log`，文档定稿后在最终树上复跑 `.state/test-all-v8.log`、各项计数相同，报 `Finished … in 0.09s` 即未重编、构件哈希不变）：264 个 core 单测 + 6 个 server 单测、186 项 CLI 契约（`expect_gate_case` 按 euid 分派，root 与非 root 两条分支的标签集相同）、4 项错误提示契约、45 项 API E2E、前端 6 文件 19 例 vitest，`cargo build --release` 零告警。历史构件：parity-v51 / bench-v22 为 md5 `a19bee8676af0c7c4b93e454c17247a3`（sha256 `d7ddc7e5…`）；parity-v46 / bench-v21 为 md5 `f53760cfe2dcba37e8c7bea19d5767ea`（sha256 `895bf48a…`）；parity-v41 为 md5 `786acf5c7cedbd305d73a6ccc1fd379c`（sha256 `bdbbb4bd…`）；parity-v33 为 md5 `b1b87a192041631281105eb6889b484f`；再往前 parity-v14 的 `ffd4b89e1ef85794d15907db75f1f127`（sha256 `c42aa439…`）、`f9b29c5b…`、`3b5dc954…`（输出对齐与 `--quiet`）、`9a6eca0d…`（检查点单次原子写）、`2dadd47e…`（200 轮压力）、`17b79346…`（50/50 交叉压力）。
 - 虚拟机全量回归（2026-12-01，当时二进制 raidman-mdadm `6507c4c6…`，sha256 `53458bee2a3250cdba697ff80d9d280f737db53aa370e06351c3a2b406246d13`）：`scripts/vm-test.sh` 经 9 轮迭代修复后全绿（退出码 0，50 项通过断言）：86 个单元测试、18 项 CLI 契约（含新增 “stop 不存在的阵列” 期望案例）、45 项 API E2E、真实 loop 设备集成测试全部通过；`--monitor` rebuild 场景另行复验，事件序列 Fail → RebuildStarted → Rebuild10…Rebuild90 → RebuildFinished → SpareActive 与上游格式逐条一致，不再出现旧二进制在 Rebuild90 后误报 DeviceDisappeared 的缺陷。迭代过程中暴露并修复的缺陷见“本次回归修复清单”。
 - 邮件投递与配置解析对齐复验（2026-12-01，二进制 `a375152e…`）：假 sendmail 捕获对比，候选与上游 mdadm 的 TestMessage 邮件（From/To/Subject/正文//proc/mdstat 快照）逐字节一致，`sendmail -t` argv 一致；`--assemble --scan --config` 对 `ARRAY devices=` 中扫描范围外的别名路径装配成功。包含这些改动的 `vm-test.sh` 全量回归第四次运行全绿（退出码 0）：89 个单元测试、19 项 CLI 契约、45 项 API E2E、54 个真实 loop 集成断言全部通过。回归期间三次失败均非代码缺陷而是共享虚拟机环境干扰（mon43 复验镜像、演示服务 `/usr/local/bin/raidman serve` 自动重装 demo 阵列被全盘扫描吸入装配），已停用演示服务并强化集成测试环境检查：动态接管所有 `clear`/`inactive` 槽位（不再限于固定槽位名），测试开始前自动解绑全部遗留 loop 设备。
 
@@ -644,43 +644,46 @@ sudo env RAIDMAN_PARITY_REPORT=./vm-artifacts/mdadm-parity \
   ./scripts/mdadm-parity.sh
 ```
 
-脚本输出 `vm-artifacts/mdadm-parity/report.md` 和逐案例差异。退出码 `0` 表示全部运行时语义通过，或差异已由上述 `PARITY-*` marker 记录；退出码 `1` 表示存在未分类差异或 README 缺少 marker。grow 的立即 sysfs 状态仅作诊断，严格比较使用 idle 状态；超级块在停止阵列后采集，避免把内核异步刷新时机误判为字段错误。
+脚本输出 `vm-artifacts/mdadm-parity/report.md` 和逐案例差异。退出码 `0` 表示全部运行时语义通过，或差异已由上述 `PARITY-*` marker 记录；退出码 `1` 表示存在未分类差异或 README 缺少 marker。grow 以及 `inspect-fail`/`manage-fail`/`quiet-manage-fail` 的立即 sysfs 状态仅作诊断，严格比较使用 `sync_action` 回到 idle 后的快照——`SET_DISK_FAULTY` 本身不等内核踢盘（`md.c:7739-7758` 的 `set_disk_faulty()` 只做 `md_error`），VM g147 六轮双侧实测：同一形状下上游自己在 6 轮里有 5 轮立即样本就是 `faulty,blocked`，0.1–0.3s 后两侧收敛成同一个 `faulty`，且 settle/kick 样本逐字相同。超级块在停止阵列后采集，避免把内核异步刷新时机误判为字段错误。
 
 ### 效率对比
 
 与上游 `mdadm 4.3` 在同一虚拟机、同一组 loop 设备上交替测量（预先 warm 设备、每场景 15 轮取中位数），
 原始数据、`strace -ttt -T` 归因与测量口径注记见 [docs/perf-comparison.md](docs/perf-comparison.md)。
-下表是交付基线 `.state/bench-v22.csv`：与 parity-v51（**551 案例 / 550 逐字节一致 / 1 已知边界 /
-0 失败**）以及全量门禁使用同一对构件（`raidman-mdadm` md5 `a19bee86…`），10 场景 × 15 轮 × 2 侧共
+下表是交付基线 `.state/bench-v23.csv`：与 parity-v56（**575 案例 / 574 逐字节一致 / 1 已知边界 /
+0 失败**）以及全量门禁使用同一对构件（`raidman-mdadm` md5 `7d8c3ac8…`），10 场景 × 15 轮 × 2 侧共
 300 个样本全部入表、无丢弃（`rc≠0` 样本为 0）。
 
 | 场景 | 候选 / 上游 中位墙钟 | 比率 | 说明 |
 |---|---|---|---|
-| `--detail` | 0.27s / 0.49s | **0.55** | 单次 4.9ms → 2.7ms；15 轮里候选 0 次更慢，两侧样本区间不相交 |
+| `--detail` | 0.27s / 0.49s | **0.55** | 单次 4.9ms → 2.7ms；15 轮里候选 0 次更慢，两侧样本区间不相交（0.22–0.29 vs 0.42–0.53） |
 | `--monitor --oneshot` | 0.13s / 0.20s | **0.65** | 单次 4.0ms → 2.6ms；同样 0/15 更慢、区间不相交 |
-| `--zero-superblock` | 0.03s / 0.04s | 0.75 | 配对差中位 −0.01s，方向一致但只有一个计时量子 |
-| `--create` RAID1（2 盘） | 0.04s / 0.04s | 1.00 | 单次接近计时分辨率，只判同水位 |
-| `--create` RAID5（4 盘） | 0.05s / 0.05s | 1.00 | |
-| reshape 全程（`--grow` + `--wait`） | 3.22s / 3.08s | 1.05 | 两侧都被内核 reshape 长尾砸中（上游最大 17.52s、候选最大 30.13s）：配对差中位 +0.12s |
-| `--examine`（4 盘 ×100） | 0.92s / 0.87s | 1.06 | 本轮唯一方向一致的变慢（11/15 轮、单次 8.7ms → 9.2ms）：取证见 [docs/perf-comparison.md](docs/perf-comparison.md) 第 3.10 节——候选每次 examine 的 syscall 只有上游的 66%（145 vs 219，0 个 `ioctl`），慢在装载阶段（启动地板高 0.4–0.7ms）而不是读路径 |
-| `--assemble --scan`（3 阵列/6 盘） | 0.14s / 0.13s | 1.08 | 旧轮的 **0.01 已撤销**：那 13.9s 是 harness 残留 `/dev/mdNNN` 节点让上游走 `util.c:1168 wait_for()` 固定退避的伪差异，取证见 [docs/perf-comparison.md](docs/perf-comparison.md) 第 8 节第 9 条；本轮配对差 +0.02s = 2 个计时量子 |
-| `--grow` 发起者返回 | 0.13s / 0.09s | 1.44 | 配对差中位只有 +0.01s（10/15）；中位比由候选单轮 0.77s 撑起，两侧区间重叠（0.06–0.18 vs 0.09–0.77） |
-| `--stop` | 0.03s / 0.02s | 1.50 | 低于计时分辨率（两个量子，配对差中位 +0.00s） |
+| `--zero-superblock` | 0.03s / 0.03s | 1.00 | v22 的 0.75 是一个计时量子（上游中位 0.04 → 0.03） |
+| `--create` RAID1（2 盘） | 0.03s / 0.03s | 1.00 | 单次接近计时分辨率，只判同水位 |
+| `--create` RAID5（4 盘） | 0.06s / 0.06s | 1.00 | |
+| `--stop` | 0.02s / 0.02s | 1.00 | v22 的 1.50 是量子噪声：候选只在 2/15 轮更慢 |
+| reshape 全程（`--grow` + `--wait`） | 3.40s / 3.21s | 1.06 | 两侧都被内核 reshape 长尾砸中（上游最大 31.31s、候选最大 37.81s）：配对差中位 +0.14s（9/15） |
+| `--examine`（4 盘 ×100） | 0.94s / 0.89s | 1.06 | 本轮唯一方向一致的变慢（14/15 轮、单次 8.9ms → 9.4ms）：取证见 [docs/perf-comparison.md](docs/perf-comparison.md) 第 3.11 节——候选每次 examine 的 syscall 只有上游的 66%（145 vs 219，0 个 `ioctl`），慢在装载阶段（启动地板高 0.4–0.7ms）而不是读路径，且跨两个从未碰读路径的构件复现 |
+| `--assemble --scan`（3 阵列/6 盘） | 0.15s / 0.14s | 1.07 | 旧轮的 **0.01 已撤销**：那 13.9s 是 harness 残留 `/dev/mdNNN` 节点让上游走 `util.c:1168 wait_for()` 固定退避的伪差异，取证见 [docs/perf-comparison.md](docs/perf-comparison.md) 第 8 节第 9 条 |
+| `--grow` 发起者返回 | 0.11s / 0.08s | 1.38 | 配对差中位 +0.03s（12/15）、两侧区间重叠（0.06–0.11 vs 0.08–0.15）；v22 的 1.44 由候选单轮 0.77s 撑起 |
 
-只有 `--detail` 与 `--monitor` 当真实优势报告；其余场景的同轮配对差大多在 ±0.02s 内、两侧
-`[min,max]` 全部重叠，1.05–1.50 这些中位比是 10ms 计时量子被中位数放大的结果，应读作“同一
-水位”——`examine` 是唯一例外：它方向一致，因此被查到 syscall 粒度而不是拿计时量子搪塞过去（逐场景
-min/中位/max 与归因见 [docs/perf-comparison.md](docs/perf-comparison.md) 第 3.10 节）。
-峰值 RSS：上游 3216–3632 kB，候选 4124–4848 kB（约 +0.8 MiB，与启动地板同源）。
+只有 `--detail` 与 `--monitor` 当真实优势报告；其余场景的同轮配对差大多在 ±0.03s 内、两侧
+`[min,max]` 全部重叠，1.00–1.38 这些中位比是 10ms 计时量子被中位数放大的结果，应读作“同一
+水位”——上一版的 stop（1.50）与 zero（0.75）本轮都回到 1.00，正好示范了为什么不能拿单轮中位比
+当回归证据（[docs/perf-comparison.md](docs/perf-comparison.md) 第 8 节第 11 条）；`examine` 是唯一例外：它
+方向一致，因此被查到 syscall 粒度而不是拿计时量子搪塞过去（逐场景 min/中位/max 与归因见第 3.11 节）。
+峰值 RSS：上游 3276–3632 kB，候选 4152–4836 kB（约 +0.8 MiB，与启动地板同源）。
 reshape 路径的五项已落地优化
 （`wait_for_idle` 步进自适应、`--wait`/`--wait-clean` 空闲 fast path、`ensure_quiescent()` 替掉固定
 50 ms 稳定窗、成员槽位扫描早停、stripe cache 需求回到上游 LCM 入参）把候选从初测的 13.75× 上游
-压到与上游同水位（v22：全程 1.05、发起者返回 1.44，都在样本区间重叠内）。三项尝试被测量推翻：下调 stripe cache
+压到与上游同水位（v23：全程 1.06、发起者返回 1.38，都在样本区间重叠内）。三项尝试被测量推翻：下调 stripe cache
 需求（引入 ENOSPC 回归，已回退，见“本次回归修复清单”第 5 项）、“上游常驻 monitor 替 grow
 预热 sysfs”的假设，以及 `lto = "fat"`（二进制小 4.0%，但启动地板 2072/2038µs 与 thin 的
 1979/2084µs 落在同一噪声带，因此不改 `Cargo.toml`）。`--grow` 剩下的差值是三次 `suspend_*` 写入（上游对“数据不搬”的级别变化走
 `No restriping needed` 早退而不写），它小于实测的轮间噪声（单轮差值 −38 到 +95 ms），因此本轮
-主动保留 reshape 状态机不变，仅在文档里记为下一轮再评估项。基准表跟随 harness 版本：harness
+主动保留 reshape 状态机不变，仅在文档里记为下一轮再评估项。本轮代码增量（第 24 节的在途 reshape
+判定链）只落在错误与边角路径上，正常成功路径的系统调用数不变，表内没有任何场景出现超出量子的位移。
+基准表跟随 harness 版本：harness
 复位口径变化后（`vm_stop_all_md` + 悬空节点清理 + 命名解耦），旧数字不可跨轮比较。
 
 功能增强审查（缺口清单、收益/成本排序、已落地项的验证证据）见 [docs/feature-audit.md](docs/feature-audit.md)。

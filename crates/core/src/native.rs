@@ -886,7 +886,7 @@ fn monitor(command: &MdCommand) -> Result<CommandOutput> {
         .or_else(|| config_mailaddr(config.as_deref()));
     // 上游在选项解析阶段就拒绝越界的 --delay/--increment，并以退出码 2 结束。
     let delay = match monitor_number(command.option("--delay")) {
-        Some(value) if value >= 1 => value,
+        Some(value) if value >= 1 && value <= u32::MAX as i64 => value as u32,
         Some(_) => {
             return Err(monitor_usage_error(&format!(
                 "mdadm: invalid delay: {}",
@@ -899,7 +899,7 @@ fn monitor(command: &MdCommand) -> Result<CommandOutput> {
     };
     let increment =
         match monitor_number(command.option("--increment")) {
-            Some(value) if (1..=99).contains(&value) => value,
+            Some(value) if (1..=99).contains(&value) => value as u32,
             Some(_) => return Err(monitor_usage_error(
                 "mdadm: please specify positive integer between 1 and 99 as rebuild increments.",
             )),
@@ -947,10 +947,26 @@ fn monitor(command: &MdCommand) -> Result<CommandOutput> {
     if hostname.is_none() {
         return Err(monitor_error("mdadm: Cannot get hostname."));
     }
+    let banner_mail = mailaddr.clone();
+    let banner_program = program.clone();
     let reporter = MonitorReporter::new(mailaddr, mailfrom, hostname.unwrap(), program, syslog);
     // 上面那一串 config_mailaddr/config_monitor_delay/config_alert_program 是本轮第一次
     // 碰 mdadm.conf，告警缓冲要赶在任何事件直接写 fd 2 之前落地。
     flush_pending_notes();
+    // 上游 Monitor.c 开环入口在 verbose>0 || quiet>0 时 stderr 播 banner（Ubuntu 4.3
+    // 发行版补丁：email 缺省填 "root" 而不是源码 tag 的空串），三行依次为 delay /
+    // email / program（program 存在才打）。--daemonise 之后 fd 2 已 detach，必须抢
+    // 在前面。
+    if verbosity(command) > 0 || command.is_flag("--quiet") {
+        eprint!("mdadm: Monitor is started with delay {delay}s\n");
+        eprint!(
+            "mdadm: Monitor using email address {}\n",
+            banner_mail.as_deref().unwrap_or("root")
+        );
+        if let Some(prog) = banner_program.as_deref() {
+            eprint!("mdadm: Monitor using program {prog}\n");
+        }
+    }
     // 上游 --oneshot 隐含 --no-sharing（spare_sharing=0）：共用 spare 迁移关闭时，
     // 既不检查也不占用 autorebuild.pid（上游 Monitor() 的 share 形参）。
     let oneshot = command.is_flag("--oneshot");
@@ -1111,8 +1127,11 @@ fn monitor_usage_error(message: &str) -> RaidError {
     }
 }
 
-fn monitor_number(value: Option<&str>) -> Option<u32> {
-    value.and_then(|value| value.parse::<u32>().ok())
+fn monitor_number(value: Option<&str>) -> Option<i64> {
+    // 上游 mdadm.c:1573-1582 用 sscanf(optarg, "%d", &int) 后判 range，非数字或
+    // 负数都会落入 range 失败分支。候选老实现把非法字串归为 None，导致 --increment=abc/-1
+    // 默默回退默认值；这里用 i64::MIN 哨兵保留“给了值但非合法”的信号，下游 range 自然拒绝。
+    value.map(|value| value.trim().parse::<i64>().unwrap_or(i64::MIN))
 }
 
 // 上游 conf_get_mailaddr()：配置文件的 MAILADDR 行是 --mail 的默认值。
@@ -3383,7 +3402,13 @@ fn check_autorebuild_sharer(scan: bool) -> Result<()> {
     }
     let text = fs::read_to_string(path)
         .map_err(|_| monitor_error(&format!("mdadm: Cannot open {AUTOREBUILD_PID_PATH} file.")))?;
-    let Some(pid) = monitor_number(text.trim().split_whitespace().next()) else {
+    let Some(pid) = text
+        .trim()
+        .split_whitespace()
+        .next()
+        .and_then(|field| field.parse::<u32>().ok())
+        .filter(|pid| *pid > 0)
+    else {
         return Err(monitor_error(&format!(
             "mdadm: Cannot read pid from {AUTOREBUILD_PID_PATH} file."
         )));
@@ -6112,9 +6137,10 @@ fn create(command: &MdCommand) -> Result<CommandOutput> {
         Some(requested) => requested,
         None => {
             // Create.c:912-936：没给 --size 就取最小盘的空闲容量（raid1 再向下取到
-            // 64KiB），verbose>0 报告定下来的值。
+            // 64KiB），verbose>0 报告定下来的值。Build.c 分支不复用该 pr_err，
+            // 所以 -B --verbose 下上游不报 “size set to”，候选要限定 persistent。
             let value = default_component_sectors(level, available_sectors, chunk_size);
-            if verbosity(command) > 0 && value > 0 {
+            if persistent && verbosity(command) > 0 && value > 0 {
                 warnings.push(format!("mdadm: size set to {}K\n", value >> 1));
             }
             value
@@ -12560,16 +12586,33 @@ fn examine_bitmap(command: &MdCommand) -> Result<CommandOutput> {
 fn examine_brief(devices: &[PathBuf], scanning: bool, verbose: bool) -> Result<CommandOutput> {
     let mut groups: Vec<BriefExamineGroup> = Vec::new();
     for path in devices {
-        if fs::metadata(path).is_err() && !scanning {
-            return Err(RaidError::Command {
-                code: 1,
-                stderr: format!(
-                    "mdadm: cannot open {}: No such file or directory",
-                    path.display()
-                ),
-            });
-        }
-        let Ok(superblock) = Superblock::read(path) else {
+        // Examine.c:64 走 dev_open(O_RDONLY|O_DIRECT)（util.c:1086 无条件加 O_DIRECT），
+        // 非块设备（/dev/zero、/dev/null 一类字符设备）与 procfs 在 open 这一步就是
+        // EINVAL；上游 !scan 时 pr_err("cannot open ...: %s", strerror) 后 return rv=1
+        // 中止整批，--scan 只跳过。老实现只判 fs::metadata 会漏掉“文件存在但打不开”，
+        // 且 read_optional_from_direct_file 里也会再 open 一次；这里 open 完直接交给
+        // 复用同一 fd 的 read_optional_from_direct_file，避免二次 syscall。
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                if !scanning {
+                    return Err(RaidError::Command {
+                        code: 1,
+                        stderr: format!(
+                            "mdadm: cannot open {}: {}",
+                            path.display(),
+                            os_error_text(&error)
+                        ),
+                    });
+                }
+                continue;
+            }
+        };
+        let Ok(Some(superblock)) = Superblock::read_optional_from_direct_file(&file) else {
             continue;
         };
         let spare = usize::from(superblock.role() >= superblock.raid_disks as u16);
@@ -28871,5 +28914,43 @@ mod tests {
         let (file, mut superblock, _, _) = bitmap_disk(2, BITMAP_MAJOR_CLUSTERED, 3, "hc", 3, 0x00);
         superblock.feature_map &= !FEATURE_BITMAP_OFFSET;
         assert!(is_bitmap_dirty(&file, &superblock));
+    }
+
+    #[test]
+    fn monitor_number_maps_non_numeric_to_sentinel() {
+        // 上游 mdadm.c:1573-1582 用 sscanf(optarg, "%d", ...)，非数字/负数都会落到
+        // range 失败分支（rc=2）；候选老实现把非法字串归为 None，默默回退默认值。
+        // 新的哨兵约定：Some(i64::MIN) 表示 “给了值但非合法”，与 Some(0/100/-1) 一样
+        // 走 range 失败，None 才是“命令行没给”。
+        assert_eq!(monitor_number(None), None);
+        assert_eq!(monitor_number(Some("1")), Some(1));
+        assert_eq!(monitor_number(Some("99")), Some(99));
+        assert_eq!(monitor_number(Some("0")), Some(0));
+        assert_eq!(monitor_number(Some("100")), Some(100));
+        assert_eq!(monitor_number(Some("-1")), Some(-1));
+        assert_eq!(monitor_number(Some("abc")), Some(i64::MIN));
+        assert_eq!(monitor_number(Some("12x")), Some(i64::MIN));
+        assert_eq!(monitor_number(Some(" 5 ")), Some(5));
+    }
+
+    #[test]
+    fn examine_brief_rejects_char_device_like_upstream() {
+        // Examine.c:64 走 dev_open(O_RDONLY|O_DIRECT)，字符设备与 procfs 在 open
+        // 这一步 EINVAL，上游 !scan 时 pr_err "cannot open ...: Invalid argument"
+        // 并 rc=1。本用例不依赖阵列现场，直接拿 /dev/zero 验证。
+        let result = examine_brief(&[PathBuf::from("/dev/zero")], false, false);
+        match result {
+            Err(RaidError::Command { code, stderr }) => {
+                assert_eq!(code, 1, "stderr={stderr}");
+                assert!(stderr.contains("cannot open /dev/zero"), "stderr={stderr}");
+                assert!(stderr.contains("Invalid argument"), "stderr={stderr}");
+            }
+            other => panic!("expected EINVAL rc=1, got {other:?}"),
+        }
+        // --scan 只跳过，不因非块设备失败。空设备列表下 brief 返回 rc=0 无输出。
+        let scan = examine_brief(&[PathBuf::from("/dev/zero")], true, false).unwrap();
+        assert_eq!(scan.exit_code, 0);
+        assert!(scan.stdout.is_empty(), "stdout={:?}", scan.stdout);
+        assert!(scan.stderr.is_empty(), "stderr={:?}", scan.stderr);
     }
 }

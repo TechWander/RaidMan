@@ -622,6 +622,38 @@ impl MdCommand {
             mode = Some(Mode::Query);
         }
 
+        // 上游 mdadm.c 主 switch 的 case 'p'(3391) / 'm'(3389) / 'd'(3385) / 'i'(3392) 只在
+        // 首次给值时落变量，后续重复都当场 pr_err "only specify ... <new> ignored." 并保留
+        // 原值；候选老实现把后一个值归入同一个 Vec，option() 取 last 会把上游本应 ignored
+        // 的那个错当生效值，非 root/无告警出口等分支因此会错错地进入下游。这里在 parse
+        // 收尾时截断到首值并补上 parse 期告警，保证行为与上游一致。
+        for (key, template) in [
+            (
+                "--program",
+                "mdadm: only specify one alter program. {value} ignored.\n",
+            ),
+            (
+                "--mail",
+                "mdadm: only specify one mailaddress. {value} ignored.\n",
+            ),
+            (
+                "--delay",
+                "mdadm: only specify delay once. {value} ignored.\n",
+            ),
+            (
+                "--pid-file",
+                "mdadm: only specify one pid file. {value} ignored.\n",
+            ),
+        ] {
+            if let Some(values) = options.get_mut(key) {
+                if values.len() > 1 {
+                    for extra in values.split_off(1) {
+                        note_parse(template.replace("{value}", &extra));
+                    }
+                }
+            }
+        }
+
         let mut command = Self {
             raw: raw.to_vec(),
             mode,
@@ -5401,5 +5433,51 @@ mod tests {
             assert_eq!(error.exit_code(), 2, "{args:?}");
             assert!(error.to_string().contains(text), "{args:?} → {error}");
         }
+    }
+
+    #[test]
+    fn monitor_repeated_program_mail_delay_pidfile_keeps_first_and_notes_rest() {
+        // 上游 mdadm.c 主 switch 的 case 'p'/'m'/'d'/'i' 只在首次给值时落变量，后续
+        // 重复都 pr_err "only specify ... <new> ignored." 并保留原值。候选 parse 收尾
+        // 时截断到首值并补 parse 期告警，monitor 分支下 option() 拿到的就是上游生效
+        // 那一个。
+        let _ = take_parse_notes();
+        let command = MdCommand::parse(&[
+            "mdadm".into(),
+            "--monitor".into(),
+            "--oneshot".into(),
+            "--program=/a".into(),
+            "--alert=/b".into(),
+            "--mail=x@y.z".into(),
+            "--mail=p@q.r".into(),
+            "--delay=10".into(),
+            "--delay=20".into(),
+            "--pid-file=/p1".into(),
+            "--pid-file=/p2".into(),
+            "/dev/md0".into(),
+        ])
+        .unwrap();
+        let notes = take_parse_notes();
+        let joined = notes.join("");
+        assert!(
+            joined.contains("mdadm: only specify one alter program. /b ignored."),
+            "notes={notes:?}"
+        );
+        assert!(
+            joined.contains("mdadm: only specify one mailaddress. p@q.r ignored."),
+            "notes={notes:?}"
+        );
+        assert!(
+            joined.contains("mdadm: only specify delay once. 20 ignored."),
+            "notes={notes:?}"
+        );
+        assert!(
+            joined.contains("mdadm: only specify one pid file. /p2 ignored."),
+            "notes={notes:?}"
+        );
+        assert_eq!(command.option("--program"), Some("/a"));
+        assert_eq!(command.option("--mail"), Some("x@y.z"));
+        assert_eq!(command.option("--delay"), Some("10"));
+        assert_eq!(command.option("--pid-file"), Some("/p1"));
     }
 }

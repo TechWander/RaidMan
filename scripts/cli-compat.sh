@@ -329,6 +329,19 @@ expect_gate_case "坏块日志 scan 无设备" 2 stderr "mdadm: No devices given
 expect_case "monitor oneshot 免 super-user 门" 0 stderr "error opening /dev/raidman-compat-does-not-exist" --monitor --oneshot /dev/raidman-compat-does-not-exist
 expect_case "monitor -1 与 --oneshot 同义" 0 stderr "error opening /dev/raidman-compat-does-not-exist" --monitor -1 /dev/raidman-compat-does-not-exist
 expect_case "monitor no-sharing 继续走到冗余判定" 0 stderr "No array with redundancy detected, stopping" --monitor --no-sharing /dev/raidman-compat-does-not-exist
+# mdadm.c:1573-1582 的 sscanf+range 门覆盖 4 种非法形态，候选需要把非数字也归入 Some(_)
+# 分支，不能默默回退默认值。
+expect_case "monitor --increment=0 越界" 2 stderr "please specify positive integer between 1 and 99 as rebuild increments." --monitor --scan --oneshot --increment=0
+expect_case "monitor --increment=100 越界" 2 stderr "please specify positive integer between 1 and 99 as rebuild increments." --monitor --scan --oneshot --increment=100
+expect_case "monitor --increment=abc 非数字" 2 stderr "please specify positive integer between 1 and 99 as rebuild increments." --monitor --scan --oneshot --increment=abc
+expect_case "monitor --increment=-1 负数" 2 stderr "please specify positive integer between 1 and 99 as rebuild increments." --monitor --scan --oneshot --increment=-1
+# 上游 case 'p'/'m'/'d'/'i' 只在首次给值时落，后续 pr_err "only specify ... <new> ignored."
+# 保留原值。候选 parse 收尾时截断到首值并补 parse 期告警，monitor 分支下 option() 拿
+# 到的就是上游生效那一个。
+expect_case "monitor 重复 --program/--alert 首值生效" 0 stderr "only specify one alter program. /bin/true ignored." --monitor --oneshot /dev/raidman-compat-does-not-exist --program=/bin/echo --alert=/bin/true
+expect_case "monitor 重复 --mail 首值生效" 0 stderr "only specify one mailaddress. b@y ignored." --monitor --oneshot /dev/raidman-compat-does-not-exist --mail=a@x --mail=b@y
+expect_case "monitor 重复 --delay 首值生效" 0 stderr "only specify delay once. 20 ignored." --monitor --oneshot /dev/raidman-compat-does-not-exist --delay=10 --delay=20
+expect_case "monitor 重复 --pid-file 首值生效" 1 stderr "only specify one pid file. /tmp/p2 ignored." --monitor --oneshot /dev/raidman-compat-does-not-exist --pid-file=/tmp/p1 --pid-file=/tmp/p2
 expect_gate_case "monitor 默认仍要 super-user" 0 stderr "No array with redundancy detected, stopping" --monitor /dev/raidman-compat-does-not-exist
 expect_case "no-sharing 归属 monitor 模式" 2 stderr "would set mdadm mode to \"monitor\", but it is already set to \"misc\"" --detail --no-sharing /dev/raidman-compat-does-not-exist
 
@@ -561,6 +574,14 @@ expect_case "examine 强制 imsm 短拼写" 1 stderr "cannot open /dev/null: Inv
   --examine -e imsm /dev/null
 expect_case "examine 强制 1.2" 1 stderr "cannot open /dev/null: Invalid argument" \
   --examine --metadata=1.2 /dev/null
+# --brief 分支同样走 dev_open(O_DIRECT)，非块设备在 open 就 EINVAL、rc=1（上游 Examine.c:64
+# 的 dev_open 在 !c->scan 时 pr_err+return 1，与 --brief 分支同一个入口）。
+expect_case "examine --brief 非块设备 EINVAL" 1 stderr "cannot open /dev/zero: Invalid argument" \
+  --examine --brief /dev/zero
+expect_case "examine --brief 空设备 EINVAL" 1 stderr "cannot open /dev/null: Invalid argument" \
+  --examine --brief /dev/null
+expect_case "examine --brief procfs EINVAL" 1 stderr "cannot open /proc/sys/vm/overcommit_memory: Invalid argument" \
+  --examine --brief /proc/sys/vm/overcommit_memory
 # 没有超级块的文件：Examine.c:106 那句带句点、rc=1；--brief 则整段静默且退 0。
 head -c 4096 /dev/zero >"$tmp/plain.img"
 expect_case "examine 无超级块文件" 1 stderr "No md superblock detected on $tmp/plain.img." \

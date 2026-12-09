@@ -1345,6 +1345,13 @@ run_suite() {
   capture build-test "$ARRAY" --build "$ARRAY" --level raid1 --raid-devices 2 --run --test \
     "${loops[0]}" "${loops[1]}"
   reset_members
+  # Build.c 不复用 Create.c:912-936 的 pr_err，--build -v 上游不报 “size set to”，
+  # 候选要限定 persistent 才打。本例钉住这一行 stderr 不出现。
+  capture build-verbose "$ARRAY" --build "$ARRAY" --level raid1 --raid-devices 2 --run \
+    --force --verbose "${loops[0]}" "${loops[1]}"
+  wait_idle "$ARRAY"
+  stop_array build-verbose-stop
+  reset_members
 
   create_array assemble-base raid1 2
   local array_uuid
@@ -2150,6 +2157,12 @@ POLICY type=disk domain=unknown' 1
   capture brief-detail "$ARRAY" --detail --brief "$ARRAY"
   capture brief-detail-verbose "$ARRAY" --detail --brief --verbose "$ARRAY"
   capture brief-examine "" --examine --brief "${loops[0]}"
+  # Examine.c:64 走 dev_open(O_RDONLY|O_DIRECT)，字符设备与 procfs 在 open 就是 EINVAL；
+  # --brief 分支也要同样拒绝，--scan 只跳过。
+  capture brief-examine-zero "" --examine --brief /dev/zero
+  capture brief-examine-null "" --examine --brief /dev/null
+  capture brief-examine-proc "" --examine --brief /proc/sys/vm/overcommit_memory
+  capture brief-examine-scan-zero "" --examine --brief --scan /dev/zero
   capture inspect-fail "$ARRAY" --manage "$ARRAY" --fail "${loops[1]}"
   wait_idle "$ARRAY"
   snapshot_state inspect-fail-idle "$ARRAY"
@@ -2466,6 +2479,19 @@ POLICY type=disk domain=unknown' 1
   reset_members
   capture monitor-scan-devs "" --monitor --scan "$ARRAY"
   capture monitor-scan-nomail "" --monitor --scan -c "$mdp_conf"
+  # Monitor 的 --increment 范围门（mdadm.c:1573-1582）与 banner（Monitor.c 入口）
+  # 都靠 stderr 落字；oneshot 单轮即退，不需 timeout。
+  capture monitor-increment-zero "" --monitor --scan --oneshot --increment=0
+  capture monitor-increment-hundred "" --monitor --scan --oneshot --increment=100
+  capture monitor-increment-nonnum "" --monitor --scan --oneshot --increment=abc
+  capture monitor-increment-neg "" --monitor --scan --oneshot --increment=-1
+  capture monitor-banner-verbose "" --monitor -v --scan --oneshot --mail=me@x.y
+  capture monitor-banner-quiet "" --monitor -q --scan --oneshot --mail=me@x.y
+  capture monitor-banner-program "" --monitor -v --scan --oneshot --program=/bin/true
+  capture monitor-repeat-program "" --monitor --oneshot "$ARRAY" --program=/bin/echo --alert=/bin/true
+  capture monitor-repeat-mail "" --monitor --oneshot "$ARRAY" --mail=a@b.c --mail=d@e.f
+  capture monitor-repeat-delay "" --monitor --oneshot "$ARRAY" --delay=10 --delay=20
+  capture monitor-repeat-pidfile "" --monitor --oneshot "$ARRAY" --pid-file=/tmp/p1 --pid-file=/tmp/p2
   reset_members
 
   create_array grow-base raid5 3

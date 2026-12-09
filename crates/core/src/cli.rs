@@ -936,26 +936,24 @@ impl MdCommand {
         // 动作盖掉（mdadm.c:353/1529-1557），而模式内的错误（如 --consistency-policy
         // 在 grow 下靠后的设备打开失败）也比候选的限制更早。
         let mut blocked: Vec<&str> = Vec::new();
-        for option in ["--nodes"] {
-            if self.option(option).is_some() {
-                blocked.push(option);
-            }
-        }
+        // --nodes 不再需要候选级拦截：模式门由 OPTION_VALIDITY 按 mdadm.c:612-614 的
+        // O(ASSEMBLE|GROW|CREATE, Nodes) 给出解析期文案，CREATE 与 GROW 又都卡死在
+        // validate_cluster_checks 的集群门（GROW 拿不到 --home-cluster，mdadm.c:621-622
+        // 只认领 CREATE/ASSEMBLE；CREATE 的 clustered 位图在 mdadm.c:1381 退 dlm），
+        // 唯一能走到执行期的 ASSEMBLE 已经接上 Assemble.c:698 的 NodeNumUpdate。
         // --update 的模式门与语法（mdadm.c:723-780）都在 validate_update 里，候选现在
-        // 能落地 ASSEMBLE 模式的 1.x 取值（Assemble.c:649-740 + super1.c:1184-1616）；
-        // MISC 的 --subarray 与 MANAGE 的 --re-add --update=devicesize 还没接，继续拦住。
-        if self.option("--update").is_some() && self.mode != Some(Mode::Assemble) {
+        // 能落地 ASSEMBLE 模式的 1.x 取值（Assemble.c:649-740 + super1.c:1184-1616），
+        // 以及 MANAGE --re-add 的四值白名单 devicesize/bbl/no-bbl/force-no-bbl
+        //（mdadm.c:768-786 + Manage.c:642-678 + super1.c:1366-1427/1484-1495）。
+        // MISC 的 --subarray 未接，继续拦住；validate_update 已按模式与取值筛过一遍。
+        if self.option("--update").is_some()
+            && !matches!(self.mode, Some(Mode::Assemble | Mode::Manage))
+        {
             blocked.push("--update");
         }
-        // mdadm.c:1151-1153：--path 只是把 optarg 存进 remove_path，只有
-        // IncrementalRemove()（Incremental.c:1655）会用它拼 remove-program 的环境变量，
-        // 普通 --incremental 带着 --path 上游连提都不提。
-        if self.option("--path").is_some()
-            && self.mode == Some(Mode::Incremental)
-            && self.is_flag("--fail")
-        {
-            blocked.push("--path");
-        }
+        // --path 只有一个消费端：mdadm.c:1682 把它交给 IncrementalRemove()，
+        // 由 policy_save_path()（policy.c:746-768）写 /run/mdadm/failed-slots 饼干；
+        // 不带 --fail 时上游连提都不提。两条都已在 native 落地（g151 Q5）。
         if self.option("--consistency-policy").is_some() && self.mode == Some(Mode::Create) {
             blocked.push("--consistency-policy");
         }
@@ -4456,6 +4454,86 @@ mod tests {
     }
 
     #[test]
+    fn cluster_options_only_gate_on_mode_and_node_count() {
+        // mdadm.c:612-622：O(ASSEMBLE|GROW|CREATE, Nodes) 与 O(CREATE|ASSEMBLE,
+        // ClusterName)。两者都在 getopt 循环里判定（mdadm.c:1185-1192），所以比
+        // mdadm.c:1346 的集群名门更早；VM g171 两侧逐字核对。
+        let error = rejection(&["--detail", "/dev/md0", "--nodes=3"]).unwrap();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error
+            .to_string()
+            .contains(":option --nodes not valid in misc mode"));
+        let error = rejection(&["--grow", "/dev/md0", "--home-cluster=c1"]).unwrap();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error
+            .to_string()
+            .contains(":option --home-cluster not valid in grow mode"));
+        // mdadm.c:615-618：--nodes 的取值门也在解析期，且只看是否 >=2。
+        for value in ["1", "0", "x"] {
+            let error =
+                rejection(&["--assemble", "/dev/md0", &format!("--nodes={value}")]).unwrap();
+            assert_eq!(error.exit_code(), 2, "{value}");
+            assert!(
+                error.to_string().contains(&format!(
+                    "clustered array needs two nodes at least: {value}"
+                )),
+                "{value}"
+            );
+        }
+        // mdadm.c:624-627：集群名只卡长度，不查合法性；65 字节才退 2。
+        let long = "c".repeat(65);
+        let error =
+            rejection(&["--assemble", "/dev/md0", &format!("--home-cluster={long}")]).unwrap();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("mdadm: Cluster name too big."));
+        // ASSEMBLE 的 --nodes 已被 Assemble.c:698 的 NodeNumUpdate 消费，不能再报“暂不
+        // 支持”；CREATE/GROW 的 --nodes 在上游同样到不了执行期，候选也卡在集群门。
+        let command = parse(&[
+            "--assemble",
+            "/dev/md0",
+            "--update=nodes",
+            "--nodes=3",
+            "--home-cluster=c1",
+        ]);
+        command.validate().unwrap();
+        let command = parse(&["--assemble", "/dev/md0", "--update=home-cluster"]);
+        command.validate().unwrap();
+        let error = parse(&["--assemble", "/dev/md0", "--update=nodes"])
+            .validate()
+            .unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        assert!(error
+            .to_string()
+            .contains("mdadm: Please specify nodes number with --nodes"));
+        // mdadm.c:1346-1352 早于 1356，但 --nodes 的取值门在更前面的 getopt 循环里：
+        // `--update=nodes --nodes=1` 先退 “clustered array needs two nodes at least”。
+        let error = rejection(&["--assemble", "/dev/md0", "--update=nodes", "--nodes=1"]).unwrap();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error
+            .to_string()
+            .contains("mdadm: clustered array needs two nodes at least: 1"));
+        // mdadm.c:1496-1502：CREATE 下 --nodes 必须配 --bitmap=clustered，且该门晚于
+        // mdadm.c:1381 的 dlm 锁，所以 clustered 的 CREATE 始终拿不到这一句。
+        let error = parse(&[
+            "--create",
+            "/dev/md0",
+            "--level=raid1",
+            "--raid-devices=2",
+            "--bitmap=internal",
+            "--nodes=3",
+            "--home-cluster=c1",
+            "/dev/sda",
+            "/dev/sdb",
+        ])
+        .validate()
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        assert!(error
+            .to_string()
+            .contains("mdadm: --nodes argument only compatible with --bitmap=clustered"));
+    }
+
+    #[test]
     fn size_option_grammar_matches_upstream_parse_size() {
         // util.c:351 parse_size()：strtoll(base=10) 跳过前导空白但不接受尾随空白，后缀
         // 只认大写 K/M/G/T 和 s，无后缀按 KiB；0、负数、十六进制都是 INVALID_SECTORS。
@@ -4994,9 +5072,111 @@ mod tests {
     }
 
     #[test]
+    fn prefer_option_is_accepted_and_carried() {
+        // --prefer 是上游模式无关标记（mdadm.c:168），值交给 map_dev_preferred 决定
+        // 成员/阵列显示名（lib.c:276）。候选必须接受它、不把值吞掉、也不报“暂不支持”。
+        let command = parse(&["--detail", "--prefer=block", "/dev/md0"]);
+        assert_eq!(command.mode, Some(Mode::Detail));
+        assert_eq!(command.option("--prefer"), Some("block"));
+        // 模式无关：换到 assemble 也照收（OPTION_EXEMPT_VALS 里那条）。
+        let other = parse(&["--monitor", "--prefer=/dev/disk/by-id", "--scan"]);
+        assert_eq!(other.option("--prefer"), Some("/dev/disk/by-id"));
+        // validate 不应因 --prefer 报 Unsupported。
+        command.validate().ok();
+    }
+
+    #[test]
+    fn re_add_update_devicesize_passes_reject_gate() {
+        // mdadm.c:768-786：MANAGE 的 -U 只在 --re-add 下允许，取值限在
+        // devicesize/bbl/no-bbl/force-no-bbl 四个。validate_update 先把语法过完，
+        // reject_unsupported_options 不再把 --update 拦成“暂不支持”。
+        let ok = parse(&[
+            "--manage",
+            "/dev/md0",
+            "--re-add",
+            "/dev/sdb1",
+            "--update=devicesize",
+        ]);
+        assert_eq!(ok.mode, Some(Mode::Manage));
+        assert_eq!(ok.option("--update"), Some("devicesize"));
+        ok.validate()
+            .expect("--re-add --update=devicesize 不该被拦");
+        // --add 配 --update：mdadm.c:770 报 only allowed with --re-add，validate_update 接。
+        let add = parse(&[
+            "--manage",
+            "/dev/md0",
+            "--add",
+            "/dev/sdb1",
+            "--update=devicesize",
+        ]);
+        let err = add.validate_update().expect_err("--add 配 --update 要拒");
+        match err {
+            RaidError::Command {
+                code: 1,
+                ref stderr,
+            } => {
+                assert!(stderr.contains("only allowed with --re-add"), "{stderr}");
+            }
+            other => panic!("非预期错误: {other:?}"),
+        }
+        // 白名单外：bogus 不是 --re-add 能用的 --update 取值。
+        let bogus = parse(&[
+            "--manage",
+            "/dev/md0",
+            "--re-add",
+            "/dev/sdb1",
+            "--update=bogus",
+        ]);
+        let err = bogus.validate_update().expect_err("bogus 要拒");
+        match err {
+            RaidError::Command {
+                code: 2,
+                ref stderr,
+            } => {
+                assert!(
+                    stderr.contains("only 'devicesize', 'bbl', 'no-bbl', and 'force-no-bbl'"),
+                    "{stderr}"
+                );
+            }
+            other => panic!("非预期错误: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn re_add_update_bbl_family_passes_reject_gate() {
+        // N3：bbl/no-bbl/force-no-bbl 三个 --update 取值与 devicesize 同走
+        // mdadm.c:772-785 的 MANAGE 白名单，不该被 reject_unsupported_options 拦成
+        // “暂不支持”，也不该被 validate_update 拒。
+        for value in ["bbl", "no-bbl", "force-no-bbl"] {
+            let ok = parse(&[
+                "--manage",
+                "/dev/md0",
+                "--re-add",
+                "/dev/sdb1",
+                &format!("--update={value}"),
+            ]);
+            assert_eq!(ok.option("--update"), Some(value), "{value}");
+            ok.validate()
+                .unwrap_or_else(|err| panic!("--re-add --update={value} 不该被拦: {err:?}"));
+        }
+        // --add 配 --update=bbl：仍报 only allowed with --re-add（rc=1）。
+        let add = parse(&["--manage", "/dev/md0", "--add", "/dev/sdb1", "--update=bbl"]);
+        let err = add.validate_update().expect_err("--add 配 --update 要拒");
+        match err {
+            RaidError::Command {
+                code: 1,
+                ref stderr,
+            } => {
+                assert!(stderr.contains("only allowed with --re-add"), "{stderr}");
+            }
+            other => panic!("非预期错误: {other:?}"),
+        }
+    }
+
+    #[test]
     fn recognised_upstream_options_report_unsupported_not_unknown() {
         // 上游接受、候选尚未实现的选项：只有真正被派发到才给“暂不支持”（退出码 1）。
-        // --path 只在 --incremental --fail 里当 remove_path 用。
+        // --path 已经落地（native 的 policy_save_path），不再列在这里。
         for (args, option) in [
             (
                 vec![
@@ -5022,10 +5202,6 @@ mod tests {
                 ],
                 "--write-zeroes",
             ),
-            (
-                vec!["--incremental", "--fail", "sdb", "--path=/dev/sdb"],
-                "--path",
-            ),
         ] {
             let raw: Vec<String> = args.iter().map(|item| (*item).to_string()).collect();
             let command = MdCommand::parse(&raw).unwrap();
@@ -5049,6 +5225,16 @@ mod tests {
             (
                 vec!["--grow", "/dev/md0", "--update-subarray=1"],
                 ":option --update-subarray not valid in grow mode",
+            ),
+            // mdadm.c:1151 只有 `case O(INCREMENTAL, IncrementalPath)`，其余模式一律
+            // 落兜底（VM g151 Q5：--assemble 报 assemble mode、--detail 报 misc mode）。
+            (
+                vec!["--assemble", "--path=x", "/dev/md121"],
+                ":option --path not valid in assemble mode",
+            ),
+            (
+                vec!["--detail", "--path=x", "/dev/md121"],
+                ":option --path not valid in misc mode",
             ),
         ] {
             let error = rejection(&args).unwrap();

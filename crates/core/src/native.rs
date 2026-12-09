@@ -18,13 +18,14 @@ use crate::md_ioctl::{
 };
 use crate::superblock::{
     aligned_read, aligned_write, bitmap_add_error, bitmap_file_contents, bitmap_grow_error,
-    choose_bm_space, format_time, home_host, human_size, human_size_brief, layout_display,
-    layout_name, level_name, level_number, local_host_note, parse_uuid, super0_homehost_words,
-    super0_uuid_words, AssembleUpdate, AssembleUpdateContext, AssembleUpdateFailure, NewMember,
-    Super0, Super0Create, Super0Disk, Super0Update, Super0UpdateContext, Superblock,
-    BITMAP_MAJOR_HI, DISK0_ACTIVE, DISK0_FAULTY, DISK0_SYNC, FEATURE_BAD_BLOCKS,
-    FEATURE_BITMAP_OFFSET, FEATURE_JOURNAL, FEATURE_NEW_OFFSET, FEATURE_REPLACEMENT,
-    FEATURE_RESHAPE_ACTIVE, MAX_SECTOR, MD_SB_MAGIC, ROLE_FAULTY, ROLE_SPARE,
+    calc_bitmap_size, choose_bm_space, format_time, home_host, human_size, human_size_brief,
+    layout_display, layout_name, level_name, level_number, local_host_note, parse_uuid,
+    super0_homehost_words, super0_uuid_words, AssembleUpdate, AssembleUpdateContext,
+    AssembleUpdateFailure, NewMember, Super0, Super0Create, Super0Disk, Super0Update,
+    Super0UpdateContext, Superblock, BITMAP_CLUSTER_NAME_OFFSET, BITMAP_MAJOR_CLUSTERED,
+    BITMAP_MAJOR_HI, BITMAP_NODES_OFFSET, BITMAP_VERSION_OFFSET, DISK0_ACTIVE, DISK0_FAULTY,
+    DISK0_SYNC, FEATURE_BAD_BLOCKS, FEATURE_BITMAP_OFFSET, FEATURE_JOURNAL, FEATURE_NEW_OFFSET,
+    FEATURE_REPLACEMENT, FEATURE_RESHAPE_ACTIVE, MAX_SECTOR, MD_SB_MAGIC, ROLE_FAULTY, ROLE_SPARE,
     SUPER0_BITMAP_SECTORS, SUPER0_DISKS, SUPERBLOCK_SIZE,
 };
 use serde::{Deserialize, Serialize};
@@ -185,6 +186,10 @@ struct ReaddPlan {
     // update_super + store_super，其余 re-add 一路不碰盘上超级块（VM g92 M4：re-add 被
     // 拒后盘上仍是 “Checksum : 0 - expected …”、Events 也没变）。
     rewrite: bool,
+    // super1.c:1413-1421 UOPT_NO_BBL 撞 active bbl 时，update_super1 先 pr_err
+    // “Cannot remove active bbl from %s”、字段一个不改但仍 rv==0 落 store_super。这句
+    // pr_err 要在 ADD_NEW_DISK 之前先打出来，故随 plan 带回给 manage_readd 拼输出。
+    note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1245,6 +1250,9 @@ const MAP_NEW_PATH: &str = "/run/mdadm/map.new";
 const MAP_LOCK_PATH: &str = "/run/mdadm/map.lock";
 /// mapfile.c:57-61 `mapname[MAP_DIRNAME]`，也就是 MAP_DIR。
 const MAP_DIR: &str = "/run/mdadm";
+/// mdadm.h:148-149 `FAILED_SLOTS_DIR`：`--path` 饼干（policy_save_path/policy_check_path）
+/// 的存放目录，第一次写时按 S_IRWXU(0700) mkdir。
+const FAILED_SLOTS_DIR: &str = "/run/mdadm/failed-slots";
 const DEV_MD_DIR: &str = "/dev/md/";
 
 /// mapfile.c:41-47 `struct map_ent`：一行四个空格分隔字段——设备名（mdX/md_dX）、
@@ -1532,6 +1540,16 @@ struct PolicyRule {
     /// 规则串拿它，再逐条 pol_new），本身不产生任何 dev_policy 条目。
     metadata: Option<String>,
     action: Option<String>,
+    /// try_rule()（policy.c:463-477）把行内每个命中的词都头插进同一条 rule 链，
+    /// pol_merge()（policy.c:300-311）遍历整条链逐个 pol_new，所以一行里写两个
+    /// `action=` 时两个都进 dev_policy、由 policy_action() 取最大值；上面那个 `action`
+    /// 只服务 find_rule()（policy.c:807-816 取首个 = 行内最后一次）的 Write_rules()，
+    /// `actions` 才是 pol_merge 遍历到的整条链。
+    actions: Vec<String>,
+    /// pol_domain：`try_rule()` 同样逐词头插，`pol_merge()`（policy.c:300-311）把每一个
+    /// 都 pol_new 进 dev_policy。`pol_merge` **不按逗号拆值**（g152 Q1），所以
+    /// `domain=A,B` 是一条值为 "A,B" 的条目，而不是 A 和 B 两条。
+    domains: Vec<String>,
     /// pol_auto：AUTO 行经 autoline()→policy_add() 也是往 config_rules 里塞
     /// `auto=<val> metadata=<版本>` 的 POLICY 规则（config.c:852-859），所以它与用户
     /// 写的 POLICY 行在 path_policy() 里是同一份清单。
@@ -1579,8 +1597,9 @@ fn conf_policyline_notes<'a>(
             rule.metadata = Some(value.to_string());
         } else if let Some(value) = policy_word_value(word, "action") {
             rule.action = Some(value.to_string());
-        } else if policy_word_value(word, "domain").is_some() {
-            // pol_domain 只有 domain_merge/domain_test 那条链读，候选不实现域匹配。
+            rule.actions.push(value.to_string());
+        } else if let Some(value) = policy_word_value(word, "domain") {
+            rule.domains.push(value.to_string());
         } else if let Some(value) = policy_word_value(word, "auto") {
             rule.auto = Some(value.to_string());
         } else {
@@ -1711,6 +1730,137 @@ fn disk_path_names(major: u32, minor: u32) -> Vec<String> {
     paths
 }
 
+/// policy.c:746-768 policy_save_path()：把“这个盘位上原来挂的是哪个阵列”写成
+/// `/run/mdadm/failed-slots/<id_path>` 里的一行 `%20s %08x:%08x:%08x:%08x`。交回要打到
+/// stderr 的文案（正常情况下是空串）：mkdir 只在非 EEXIST 时报错并直接返回，fopen 失败
+/// 报同一句，fprintf <= 0 报那句照抄上游笔误的 “Failed to write to <id_path> cookie”。
+/// 路径是 `snprintf(path, PATH_MAX, FAILED_SLOTS_DIR "/%s", id_path)` 拼的 —— 直接串接而
+/// 不是 dirname 拼接，所以取值带 ‘/’ 会落进不存在的子目录（ENOENT）、空串会撞到目录本身
+/// （EISDIR），两句都在 g151 Q5 实测到；超过 4095 字节的部分被截掉。
+fn policy_save_path(id_path: &str, array: &MapEntry) -> String {
+    use std::os::unix::fs::DirBuilderExt;
+    let failed = fs::DirBuilder::new().mode(0o700).create(FAILED_SLOTS_DIR);
+    if let Err(error) = failed {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return format!(
+                "mdadm: can't create file to save path to old disk: {}\n",
+                os_error_text(&error)
+            );
+        }
+    }
+    let joined = format!("{FAILED_SLOTS_DIR}/{id_path}");
+    let mut end = joined.len().min(4095);
+    while !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut file = match fs::File::create(&joined[..end]) {
+        Ok(file) => file,
+        Err(error) => {
+            return format!(
+                "mdadm: can't create file to save path to old disk: {}\n",
+                os_error_text(&error)
+            )
+        }
+    };
+    let text = format!("{:>20} {}\n", array.metadata, map_uuid_text(array.uuid));
+    match file.write_all(text.as_bytes()) {
+        Ok(()) => String::new(),
+        Err(_) => "mdadm: Failed to write to <id_path> cookie\n".to_string(),
+    }
+}
+
+/// policy.c:773-795 policy_check_path()：拿这台设备在 /dev/disk/by-path 下的裸名逐个去
+/// FAILED_SLOTS_DIR 找饼干，**第一个能打开的文件**就是答案 —— 哪怕里面的内容一个字段都
+/// 没转换成功，上游也照样 break，所以返回假时 target 里是垃圾；调用方只在返回真时才用它
+/// （Incremental.c:172）。填进去的两项对应 `struct map_ent` 的 metadata 与 uuid 四个段。
+fn policy_check_path(dev: (u32, u32), target: &mut MapEntry) -> bool {
+    for name in disk_path_names(dev.0, dev.1) {
+        // fopen(path,"r") 打不开（不存在、是目录、没权限）就换下一个名字。
+        let Ok(bytes) = fs::read(format!("{FAILED_SLOTS_DIR}/{name}")) else {
+            continue;
+        };
+        return cookie_target(&String::from_utf8_lossy(&bytes), target) == 5;
+    }
+    false
+}
+
+/// `policy_check_path()` 里那次 `fscanf(f, " %20s %x:%x:%x:%x\n", …)`：交回成功转换的字段数
+/// （调用方要正好 5 个），并把转换成功的字段写进 target。`%20s` 是最多 20 个非空白字节
+/// （`char metadata[30]` 只放得下 20 个字符加 NUL），四个 `%x` 之间是必须出现的字面 ‘:’；
+/// glibc 的 %x 走 strtoul，所以带符号会回绕、超过 8 个十六进制位按低 32 位截断。
+fn cookie_target(text: &str, target: &mut MapEntry) -> usize {
+    let body = text.trim_start();
+    let word: String = body
+        .chars()
+        .take(20)
+        .take_while(|ch| !ch.is_whitespace())
+        .collect();
+    if word.is_empty() {
+        return 0;
+    }
+    target.metadata = word.clone();
+    let mut rest = body[word.chars().count()..].trim_start();
+    let mut matched = 1usize;
+    let mut uuid = target.uuid;
+    for slot in 0..4 {
+        let Some((value, used)) = scan_hex_u32(rest) else {
+            break;
+        };
+        uuid[slot] = value;
+        matched += 1;
+        rest = rest[used..].trim_start();
+        // 字面 ‘:’ 只在还有下一段时要求。
+        if slot < 3 {
+            let Some(tail) = rest.strip_prefix(':') else {
+                break;
+            };
+            rest = tail.trim_start();
+        }
+    }
+    if matched == 5 {
+        target.uuid = uuid;
+    }
+    matched
+}
+
+/// glibc `scanf("%x")` 的一次取值：可选符号、可选 “0x” 前缀、至少一个十六进制位，交回
+/// 值与吃掉的字节数。吃不下（一个十六进制位都没有）返回 None，对应“转换在此中止”。
+fn scan_hex_u32(text: &str) -> Option<(u32, usize)> {
+    let bytes = text.as_bytes();
+    let mut at = 0usize;
+    let negative = match bytes.first() {
+        Some(b'+') => {
+            at = 1;
+            false
+        }
+        Some(b'-') => {
+            at = 1;
+            true
+        }
+        _ => false,
+    };
+    if text[at..].starts_with("0x") || text[at..].starts_with("0X") {
+        at += 2;
+    }
+    let start = at;
+    while at < bytes.len() && bytes[at].is_ascii_hexdigit() {
+        at += 1;
+    }
+    if at == start {
+        return None;
+    }
+    let mut value: u128 = 0;
+    for digit in text[start..at]
+        .chars()
+        .filter_map(|digit| digit.to_digit(16))
+    {
+        value = value.saturating_mul(16).saturating_add(u128::from(digit));
+    }
+    // strtoul 只在越过 ULONG_MAX 时饱和，之后赋给 unsigned int 是取低 32 位。
+    let low = value.min(u128::from(u64::MAX)) as u32;
+    Some((if negative { low.wrapping_neg() } else { low }, at))
+}
+
 /// policy.c:228-238 disk_type()：stat /sys/dev/block/M:m/partition 能成就算分区。
 fn disk_type_name(major: u32, minor: u32) -> &'static str {
     if Path::new(&format!("/sys/dev/block/{major}:{minor}/partition")).exists() {
@@ -1747,12 +1897,20 @@ fn policy_rule_matches(rule: &PolicyRule, paths: Option<&[String]>, type_name: &
     path_ok >= 0 && type_ok >= 0
 }
 
+/// util.c:1192-1196 的 `superlist[]` 名字（按那个顺序），即 pol_new() 认得的六份元数据。
+/// 与 `crate::superblock::SUPERLIST`（config 的 AUTO 行用的四份）的差别只多 mbr/gpt
+/// 两个分区表，但 POLICY 行写 `metadata=mbr` 在上游是能过的（不报 unrecognised）。
+const POLICY_METADATA_NAMES: [&str; 6] = ["0.90", "1.x", "ddf", "imsm", "mbr", "gpt"];
+
+/// path_policy() 末尾控制器域注入所挂的元数据名（上游是 super_imsm.name 那个指针）。
+const IMSM_DOMAIN_METADATA: &str = "imsm";
+
 /// policy.c:43-76 pol_new() 的 metadata 归一：先按 superlist 名字逐个 strcmp（注意大小写
 /// 敏感，跟 autoline() 的 strcasecmp 不一样），再认 “1/1.0/1.1/1.2”→1.x；都不算就
 /// pr_err 一句并把这条规则钉在 "unknown" 上，于是 conf_test_metadata 的 pol_for_each
 /// 再也匹配不到它（g87 Z6）。
 fn policy_metadata_version(text: &str, index: usize, notes: &mut String) -> Option<&'static str> {
-    if let Some(version) = crate::superblock::SUPERLIST
+    if let Some(version) = POLICY_METADATA_NAMES
         .iter()
         .find(|version| *version == &text)
     {
@@ -1779,73 +1937,155 @@ fn reset_policy_bad_metadata() {
     POLICY_BAD_METADATA.with(|cell| *cell.borrow_mut() = None);
 }
 
-/// policy.c:365-380 path_policy() 里 `auto=` 的那一支：把 config_rules（文件倒序，
-/// notes.policies 已经是这个序）中匹配上这台设备的规则合并成 conf_test_metadata 吃的
-/// `(metadata, value)` 清单。三点简化都有源码依据：
-/// - PART-POLICY 行走 pol_merge_part()（policy.c:313-353），它只合 action/domain，
-///   **不合 auto**，所以这里只扫 POLICY 行；
-/// - metadata= 缺省 → 对 superlist 四个版本各发一条。上游 pol_for_each 的判定是
-///   `!p->metadata || strcmp(p->metadata, version)==0`，而 version 恒是这四个名字之一，
-///   两种写法逐字等价；
-/// - conf_test_metadata（config.c:1173-1181）只 strcmp "yes"/"homehost"/"no" 三个字面值
-///   （大小写敏感），其余取值不产生任何条目，等价于没写。
-fn device_policy_auto(dev: (u32, u32), notes: &mut String) -> Vec<(&'static str, &'static str)> {
-    // config_rules 是 policyline()/policy_add() 逐个头插出来的，也就是文件倒序；autoline()
-    // 追加的规则不写 path=/type=，永远匹配，候选在 conf_auto_rules() 里单独给。这里只须
-    // 拿到 POLICY 行的遍历序（notes.policies 在 conf_notes_in() 末尾已经翻成链表序），
-    // 因为它是 POLICY_BAD_METADATA 那句 pr_err 的唯一产出源。
+/// 一次 path_policy() 的三份产出。上游 Incremental.c:171 只调一次 disk_policy()，那一份
+/// pol 同时喂给 pol_auto / pol_act / pol_domain 三个消费端，所以候选这边也必须是一轮扫掠
+/// 把三份一起算出来 —— 分三轮跑会让 `metadata=…` 那句 pr_err 播三遍（policy.c:67-73 的
+/// static prev 比的是指针，同一条规则三轮下来指针没变，但每轮的**第一条**规则都会把 prev
+/// 换掉，两条规则的配置就变成 2×3 句；parity-v57 incpol-bad-meta-dup：上游 2、候选 4）。
+struct DevicePolicy {
+    auto: Vec<(&'static str, &'static str)>,
+    actions: Vec<PolicyAction>,
+    domains: Vec<PolicyDomain>,
+}
+
+/// `policy_for_rules()` 的设备侧包装：一次 disk_policy()。config_rules 是
+/// policyline()/policy_add() 逐个头插出来的，也就是文件倒序；autoline() 追加的规则不写
+/// path=/type=，永远匹配，候选在 conf_auto_rules() 里单独给。
+fn device_policy_all(dev: (u32, u32), notes: &mut String) -> DevicePolicy {
     let policies = conf_load().policies;
     // policy.c:498 disk_policy()：config_rules_has_path 为假时 paths=NULL，写过 path=
     // 的规则一律匹配不上，也不必去扫 /dev/disk/by-path。
     let has_path = policies.iter().any(|rule| rule.has_path);
     let paths = has_path.then(|| disk_path_names(dev.0, dev.1));
     let type_name = disk_type_name(dev.0, dev.1);
-    policy_auto_for_rules(&policies, paths.as_deref(), type_name, notes)
+    let mut policy = policy_for_rules(&policies, paths.as_deref(), type_name, notes);
+    // policy.c:386 `for (i=0; paths && paths[0] && superlist[i]; i++)`：只看第一个裸名。
+    if let Some(Some(first)) = paths.as_deref().map(<[String]>::first) {
+        if let Some(value) = disk_controller_domain(first, dev) {
+            policy.domains.push(PolicyDomain {
+                metadata: Some(IMSM_DOMAIN_METADATA),
+                value: value.to_string(),
+            });
+            sort_policy_domains(&mut policy.domains);
+        }
+    }
+    policy
+}
+
+/// conf_test_metadata 吃的 `(metadata, auto)` 清单，见 `policy_for_rules()`。
+fn device_policy_auto(dev: (u32, u32), notes: &mut String) -> Vec<(&'static str, &'static str)> {
+    device_policy_all(dev, notes).auto
+}
+
+/// policy.c:365-380 path_policy() 里 `auto=` 的那一支的取值：
+/// conf_test_metadata（config.c:1173-1181）只 strcmp "yes"/"homehost"/"no" 三个字面值
+/// （大小写敏感），其余取值不产生任何条目，等价于没写 —— 但键本身在，pol_new() 就被调过，
+/// metadata 归一那句 pr_err 照播。
+fn policy_auto_value(auto: &str) -> Option<&'static str> {
+    match auto {
+        "yes" => Some(crate::superblock::AUTO_YES),
+        "no" => Some(crate::superblock::AUTO_NO),
+        "homehost" => Some(crate::superblock::AUTO_HOMEHOST),
+        _ => None,
+    }
+}
+
+/// 一次 path_policy() 的等价物：规则链只走一遍，action/domain/auto 三份条目一起产出。
+/// 三点简化都有源码依据：
+/// - PART-POLICY 行走 pol_merge_part()（policy.c:313-353），它只合 action/domain，
+///   **不合 auto**；
+/// - metadata= 缺省 → 对 superlist 四个版本各发一条。上游 pol_for_each 的判定是
+///   `!p->metadata || strcmp(p->metadata, version)==0`，而 version 恒是这四个名字之一，
+///   两种写法逐字等价；
+/// - 一条规则带几个键，pol_merge 就调几次 pol_new，但传的是同一个 metadata 指针 → 那句
+///   pr_err 每条规则最多一次，所以要等整条规则确认“至少产出一个条目”后才归一一次。
+fn policy_for_rules(
+    policies: &[PolicyRule],
+    paths: Option<&[String]>,
+    type_name: &str,
+    notes: &mut String,
+) -> DevicePolicy {
+    let mut policy = DevicePolicy {
+        auto: Vec::new(),
+        actions: Vec::new(),
+        domains: Vec::new(),
+    };
+    for (index, rule) in policies.iter().enumerate() {
+        // policy.c:381-387：rule_policy 行拿设备自己的 type 比；rule_part 行只在设备
+        // 真是分区时参与，而且 pol_match() 收到的 type 是写死的 "disk"。
+        let part_rule = rule.part && type_name == "part";
+        let hit = if !rule.part {
+            policy_rule_matches(rule, paths, type_name)
+        } else if part_rule {
+            part_policy_rule_matches(rule, paths)
+        } else {
+            false
+        };
+        if !hit || (rule.actions.is_empty() && rule.domains.is_empty() && rule.auto.is_none()) {
+            continue;
+        }
+        // Some(Some(_))：认得的版本；Some(None)：认不出（条目仍进链，钉在 "unknown" 上）；
+        // None：规则没写 metadata=，条目不限元数据版本。
+        let scoped = rule
+            .metadata
+            .as_deref()
+            .map(|text| policy_metadata_version(text, index, notes));
+        let metadata = scoped.map(|name| name.unwrap_or("unknown"));
+        if !rule.part {
+            if let Some(value) = rule.auto.as_deref().and_then(policy_auto_value) {
+                let versions: Vec<&'static str> = match scoped {
+                    None => crate::superblock::SUPERLIST.to_vec(),
+                    Some(Some(name)) => vec![name],
+                    Some(None) => Vec::new(),
+                };
+                policy
+                    .auto
+                    .extend(versions.into_iter().map(|name| (name, value)));
+            }
+        }
+        for value in &rule.actions {
+            policy.actions.push(PolicyAction {
+                metadata,
+                value: value.clone(),
+            });
+        }
+        // pol_merge_part 的 part 来自 pol_match()（policy.c:260-298）里最后一个带
+        // -partNN 的 path，与 fnmatch 是否命中无关；而且只有“命中了”才会走到这里。
+        // 上游若一条 path= 都没写（pathok==0）会拿 NULL 去 strlen 而崩（g152 不建模
+        // 那个 SIGSEGV），候选在这种行上退化成不追加后缀。
+        let part = part_rule
+            .then(|| {
+                paths
+                    .unwrap_or_default()
+                    .iter()
+                    .find_map(|path| path_part_split(path).map(|(_, part)| part.to_string()))
+            })
+            .flatten();
+        for value in &rule.domains {
+            policy.domains.push(PolicyDomain {
+                metadata,
+                value: match &part {
+                    Some(part) => format!("{value}-{part}"),
+                    None => value.clone(),
+                },
+            });
+        }
+    }
+    sort_policy_domains(&mut policy.domains);
+    policy
 }
 
 /// `device_policy_auto()` 的纯函数部分：给定 config_rules 的遍历序、这台设备的
 /// by-path 裸名清单（可 NULL）与类型，算出它带走的 `(metadata, auto)` 条目。
 /// 单测走这一层，不碰 /dev、/sys 与全局 conf 缓存。
+#[cfg(test)]
 fn policy_auto_for_rules(
     policies: &[PolicyRule],
     paths: Option<&[String]>,
     type_name: &str,
     notes: &mut String,
 ) -> Vec<(&'static str, &'static str)> {
-    policies
-        .iter()
-        .enumerate()
-        .filter(|(_, rule)| !rule.part && policy_rule_matches(rule, paths, type_name))
-        .flat_map(|(index, rule)| policy_auto_entries(rule, index, notes))
-        .collect()
-}
-
-/// 把一条命中设备的 POLICY 规则摊平成若干 `(metadata, auto)` 条目；index 是这条规则在
-/// config_rules 里的下标，只用来复现 pol_new() 那句 pr_err 的按指针去重。
-fn policy_auto_entries(
-    rule: &PolicyRule,
-    index: usize,
-    notes: &mut String,
-) -> Vec<(&'static str, &'static str)> {
-    let Some(auto) = rule.auto.as_deref() else {
-        return Vec::new();
-    };
-    let value = match auto {
-        "yes" => crate::superblock::AUTO_YES,
-        "no" => crate::superblock::AUTO_NO,
-        "homehost" => crate::superblock::AUTO_HOMEHOST,
-        _ => return Vec::new(),
-    };
-    let scoped: Vec<&'static str> = match rule.metadata.as_deref() {
-        None => crate::superblock::SUPERLIST.to_vec(),
-        Some(text) => policy_metadata_version(text, index, notes)
-            .into_iter()
-            .collect(),
-    };
-    scoped
-        .into_iter()
-        .map(|metadata| (metadata, value))
-        .collect()
+    policy_for_rules(policies, paths, type_name, notes).auto
 }
 
 /// Assemble.c:314/548 与 Incremental.c:171 的 `devid_policy(rdev)`：拿设备号的 major/minor
@@ -1858,6 +2098,305 @@ fn device_auto_for(path: &Path, notes: &mut String) -> Vec<(&'static str, &'stat
         Some(number) => device_policy_auto((number.major, number.minor), notes),
         None => Vec::new(),
     }
+}
+
+/// mdadm.h:1437-1445 的 `enum policy_action` 里 Incremental/Assemble 要用的档位，编号就是
+/// 上游的枚举序（`policy_action_allows()` 拿它比大小）。
+const ACT_RE_ADD: u8 = 2;
+const ACT_SPARE: u8 = 3;
+const ACT_SPARE_SAME_SLOT: u8 = 4;
+const ACT_FORCE_SPARE: u8 = 5;
+const ACT_ERR: u8 = 6;
+
+/// policy.c:20-29 `struct dev_policy` 里 `action=` 的那一份条目。上游的 `name` 是
+/// pol_act 这个全局符号的指针（mdadm.h:1386-1388 注释说明名字按地址比），候选这一层
+/// 只收 action 一种键，所以不存 name；`metadata` 是 pol_new()（policy.c:43-76）归一后的
+/// 版本名，`None` 是规则里没写 metadata=。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PolicyAction {
+    metadata: Option<&'static str>,
+    value: String,
+}
+
+/// mdadm.h:1398-1403 pol_for_each 的过滤条件 `!_metadata || !item->metadata ||
+/// _metadata == item->metadata`（上游比的是指针，但能进到这里的只有 superlist 名与
+/// "unknown"，比字符串等价）：要查的版本为 NULL 时条目一律算命中，条目自己没写版本时
+/// 任何查询也算命中。`policy_metadata_version()` 认不出的版本被 pol_new 钉在 "unknown"
+/// 上（policy.c:66），于是对任何真实超级块都不命中。
+fn policy_action_scoped(entry: &PolicyAction, metadata: Option<&str>) -> bool {
+    policy_action_scoped_meta(entry.metadata, metadata)
+}
+
+/// mdadm.h:1398-1403 pol_for_each 的过滤条件，action 与 domain 两条链共用。
+fn policy_action_scoped_meta(entry: Option<&str>, metadata: Option<&str>) -> bool {
+    match (metadata, entry) {
+        (Some(want), Some(scope)) => scope == want,
+        _ => true,
+    }
+}
+
+/// policy.c:579-590 policy_action()：命中条目里 map_act() 的最大值，一条都没有是
+/// act_default=0。
+fn policy_action(entries: &[PolicyAction], metadata: Option<&str>) -> u8 {
+    entries
+        .iter()
+        .filter(|entry| policy_action_scoped(entry, metadata))
+        .map(|entry| policy_action_rank(&entry.value))
+        .max()
+        .unwrap_or(0)
+}
+
+/// policy.c:592-599 policy_action_allows()：act_err 一律不许，否则拿大小比。注意
+/// “写错的 action” 会把整台设备的动作权限全部削光（g148 的 action=bogus）。
+fn policy_action_allows(entries: &[PolicyAction], metadata: Option<&str>, want: u8) -> bool {
+    let act = policy_action(entries, metadata);
+    if act == ACT_ERR {
+        return false;
+    }
+    act >= want
+}
+
+/// policy.c:424-437 disk_policy() → path_policy()（policy.c:365-397）里 `action=` 那一份。
+/// 上游后面还有 pol_sort()+pol_dedup()：policy_action() 取最大值、去重不改变最大值，
+/// 所以候选不建模。每一次调用都是一轮完整扫掠（与 `device_policy_auto()`、
+/// `device_domain_policy()` 共用 `device_policy_all()`），对应上游一次 disk_policy()。
+fn device_action_policy(dev: (u32, u32), notes: &mut String) -> Vec<PolicyAction> {
+    device_policy_all(dev, notes).actions
+}
+
+/// policy.c:20-29 `struct dev_policy` 里 `domain=` 的那一份条目。与 `PolicyAction` 同构，
+/// 但值是**域名的完整拼写**（PART-POLICY 行已经被 pol_merge_part 追加过 `-partNN`），
+/// 并且已经按 pol_sort 的序排好：主序是 `strcmp(value)`，只有 value 完全相同才比
+/// metadata 指针（pol_lesseq，policy.c:78-99）。这一条很关键 —— `domain_test()` 靠
+/// “两边都是升序” 来单调推进指针，value 主序正好保证了过滤后的子序列仍然升序。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PolicyDomain {
+    metadata: Option<&'static str>,
+    value: String,
+}
+
+/// 同一个 value 重复出现时拿 metadata 的序做二次排序键。上游比的是字符串地址（受
+/// Makefile:166-173 链接序影响），但那只在 value 完全相同时才参与，而重复值在
+/// domain_test 里无论先后都是同一个判定，所以候选用 superlist 下标就够确定性。
+fn policy_domain_metadata_rank(metadata: Option<&str>) -> u8 {
+    match metadata {
+        None => 0,
+        Some(name) => POLICY_METADATA_NAMES
+            .iter()
+            .position(|known| *known == name)
+            .map_or(u8::MAX, |index| 1 + index as u8),
+    }
+}
+
+/// `device_domain_policy()` 的纯函数部分，单测走这一条。PART-POLICY 那一支走
+/// pol_merge_part（policy.c:313-353）而不是 pol_merge，已经在 `policy_for_rules()` 里统一处理。
+#[cfg(test)]
+fn domain_policy_for_rules(
+    policies: &[PolicyRule],
+    paths: Option<&[String]>,
+    type_name: &str,
+    notes: &mut String,
+) -> Vec<PolicyDomain> {
+    policy_for_rules(policies, paths, type_name, notes).domains
+}
+
+/// pol_sort()（policy.c:101-160）+ pol_dedup()（policy.c:116-128）：域名升序是
+/// `domain_test()` 单向游标的前提，控制器域那条也要走一遍同样的排序。
+fn sort_policy_domains(entries: &mut Vec<PolicyDomain>) {
+    entries.sort_by(|a, b| {
+        a.value.cmp(&b.value).then_with(|| {
+            policy_domain_metadata_rank(a.metadata).cmp(&policy_domain_metadata_rank(b.metadata))
+        })
+    });
+    entries.dedup_by(|a, b| a.value == b.value && a.metadata == b.metadata);
+}
+
+/// super-intel.c:11280-11287 那张 hba->type → 域名映射表（find_disk_attached_hba()
+/// 命中的那块 Intel 控制器是什么驱动，域名就是什么）。上游的 HBA 清单只收 Intel 的
+/// PCI 设备，所以候选只认这四个驱动名，别的一律“不算命中”，继续往上找。
+fn imsm_hba_domain(driver: &str) -> Option<&'static str> {
+    match driver {
+        "isci" => Some("isci"),
+        "ahci" | "isw" => Some("ahci"),
+        "vmd" => Some("vmd"),
+        "nvme" => Some("nvme"),
+        _ => None,
+    }
+}
+
+/// super-intel.c:11264-11295 imsm_get_disk_controller_domain()：path_policy() 末尾给
+/// “paths[0] 存在”的盘注入一条 metadata=imsm 的域。g154 的三组实测把它的影响钉死了：
+/// - A1（规则里有 path=，这块盘在 /dev/disk/by-path 有链接，规则本身没写 domain=）→
+///   try_spare 的“无域即静默”门被这条注入跨过，最后报 “not in a compatible domain”；
+/// - A2（整份配置一条 path= 都没有 → config_rules_has_path==0 → 上游根本不去扫目录）→
+///   静默 rc=1，门是可达的；
+/// - A3（有 path= 规则，但这块盘没有任何 by-path 链接 → paths[0]==NULL）→ 同样静默。
+/// 域名取“这块盘挂在哪块 Intel HBA 上”：上游是 devt_to_devpath(rdev, 1, NULL) 削掉最后
+/// 一段后拿 find_intel_devices() 的清单做前缀比对（path_attached_to_hba）；候选顺着
+/// sysfs 的真实路径往上找第一个 vendor=0x8086 且带 driver 符号链接的目录，驱动名映射
+/// 同上，找不到就是 "unknown" —— 循环盘、virtio 盘两侧都是 "unknown"。上游还额外要求
+/// OROM/设备号白名单，那部分只决定“算不算 Intel 控制器”，非 Intel 主机两边一致。
+fn disk_controller_domain(name: &str, dev: (u32, u32)) -> Option<&'static str> {
+    // 上游是 stat("/dev/disk/by-path/" + paths[0])：链接断了就 drv=NULL，不注入。
+    let link = Path::new("/dev/disk/by-path").join(name);
+    if !link.exists() {
+        return None;
+    }
+    let sys = format!("/sys/dev/block/{}:{}", dev.0, dev.1);
+    let Ok(path) = fs::canonicalize(&sys) else {
+        // super-intel.c:11277-11279：devt_to_devpath() 给 NULL 时是直接 return "unknown"。
+        return Some("unknown");
+    };
+    let mut dir = path.parent()?;
+    loop {
+        if let Some(vendor) = fs::read_to_string(dir.join("vendor")).ok() {
+            if vendor.trim() == "0x8086" {
+                if let Some(driver) = fs::read_link(dir.join("driver")).ok() {
+                    if let Some(domain) = driver
+                        .file_name()
+                        .and_then(|leaf| imsm_hba_domain(&leaf.to_string_lossy()))
+                    {
+                        return Some(domain);
+                    }
+                }
+            }
+        }
+        let Some(parent) = dir.parent() else {
+            return Some("unknown");
+        };
+        dir = parent;
+    }
+}
+
+/// policy.c:424-437 disk_policy() → path_policy()（policy.c:365-397）里 `domain=` 那一份。
+/// 规则那份之外还有 path_policy() 末尾的控制器域注入（policy.c:386-393，只有 imsm 实现了
+/// 那个钩子），它由 g154 实测钉住，见 `disk_controller_domain()`；两者都在
+/// `device_policy_all()` 这一轮里做完。
+fn device_domain_policy(dev: (u32, u32), notes: &mut String) -> Vec<PolicyDomain> {
+    device_policy_all(dev, notes).domains
+}
+
+/// policy.c:15-17 那串 `struct domainlist`：候选用一个升序、去重的 Vec 顶替（上游拿
+/// domain_merge_one 维护的就是这个不变量）。
+type DomainList = Vec<String>;
+
+/// policy.c:623-643 domain_merge_one()：在升序链里找插入点，已有同值就不动。
+fn domain_merge_one(domains: &mut DomainList, domain: &str) {
+    match domains.binary_search_by(|entry| entry.as_str().cmp(domain)) {
+        Ok(_) => {}
+        Err(index) => domains.insert(index, domain.to_string()),
+    }
+}
+
+/// policy.c:658-668 domain_merge()：把 pollist 里适用于 metadata 的域全部并进 domp。
+/// `pol_find(pollist, pol_domain) == NULL` 时 pol_for_each 一轮都不走 → domp 不变。
+fn domain_merge(domains: &mut DomainList, entries: &[PolicyDomain], metadata: Option<&str>) {
+    for entry in entries {
+        if policy_action_scoped_meta(entry.metadata, metadata) {
+            domain_merge_one(domains, &entry.value);
+        }
+    }
+}
+
+/// policy.c:706-717 domain_from_array()：对 `mdi->devs` 里每一个成员重做一次
+/// devid_policy()，把适用于 metadata 的域全并进来。候选的成员清单由调用方从
+/// `/sys/block/<devnm>/md/dev-*/block/dev` 取出（array_try_spare 那次 sysfs_read 带了
+/// GET_DEVS）。spare-group= 不在这条链上（那是 Assemble/Monitor 自己 domain_add 的），
+/// g152 Q2 就是钉这一条。
+fn domain_from_array(
+    members: impl Iterator<Item = (u32, u32)>,
+    metadata: Option<&str>,
+    notes: &mut String,
+) -> DomainList {
+    let mut domains = DomainList::new();
+    for dev in members {
+        let entries = device_domain_policy(dev, notes);
+        domain_merge(&mut domains, &entries, metadata);
+    }
+    domains
+}
+
+/// policy.c:670-697 domain_test()：设备域集（已按 value 升序）是否全部落在阵列域集
+/// 里。-1 = 设备根本没有任何域（调用方自己决定怎么办），0 = 有域但不全匹配，
+/// 1 = 有域且全匹配。上游依赖两个链表都升序才能单向推进 `dom`，候选的
+/// `domain_policy_for_rules()` 已经按 value 排好，所以同样单向走。
+/// 上游那一支 `metadata == "imsm"` 把 found_any 打回 -1（policy.c:690-692）对原生
+/// 元数据永不触发，候选不建模。
+///
+/// `domains` 必须是升序（`domain_from_array()` 给的就是），`entries` 必须是
+/// `domain_policy_for_rules()` 排好的那份 —— 两道都是单向游标的前提。
+fn domain_test(domains: &DomainList, entries: &[PolicyDomain], metadata: Option<&str>) -> i8 {
+    let mut found_any = -1i8;
+    let mut cursor = 0usize;
+    for entry in entries {
+        if !policy_action_scoped_meta(entry.metadata, metadata) {
+            continue;
+        }
+        found_any = 1;
+        while cursor < domains.len() && domains[cursor] < entry.value {
+            cursor += 1;
+        }
+        if cursor >= domains.len() || domains[cursor] != entry.value {
+            return 0;
+        }
+    }
+    found_any
+}
+
+/// policy.c:242-257 path_has_part()：从末尾往前扫连续数字，剩下的前缀要至少 5 个字符
+/// 且末尾正好是 “-part”。返回上游用的两个切片：剥掉 “-partNN” 的名字（fnmatch 吃它）
+/// 与 “partNN”（pol_merge_part 往 domain 后面接 “-partNN”）。
+fn path_part_split(path: &str) -> Option<(&str, &str)> {
+    let bytes = path.as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1].is_ascii_digit() {
+        end -= 1;
+    }
+    if end < 5 || &path[end - 5..end] != "-part" {
+        return None;
+    }
+    Some((&path[..end - 5], &path[end..]))
+}
+
+/// policy.c:260-298 pol_match() 带 `part` 的那一支（只给 PART-POLICY 行走）：path= 的
+/// glob 比的是剥掉 -partNN 的名字，type 比的是调用方写死的 "disk"。`paths == NULL`
+/// 时上游把 pathok 置 -1 后 continue → 整行作废。
+fn part_policy_rule_matches(rule: &PolicyRule, paths: Option<&[String]>) -> bool {
+    let mut path_ok: i8 = 0;
+    let mut type_ok: i8 = 0;
+    if !rule.paths.is_empty() {
+        path_ok = -1;
+        let Some(paths) = paths else {
+            return false;
+        };
+        for path in paths {
+            let Some((stem, _)) = path_part_split(path) else {
+                continue;
+            };
+            if rule.paths.iter().any(|pattern| glob_match(pattern, stem)) {
+                path_ok = 1;
+            }
+        }
+    }
+    if !rule.kinds.is_empty() {
+        type_ok = -1;
+        if rule.kinds.iter().any(|kind| kind == "disk") {
+            type_ok = 1;
+        }
+    }
+    path_ok >= 0 && type_ok >= 0
+}
+
+/// policy.c:603-610 disk_action_allows()：重算一次这台设备的 dev_policy 再问门。
+/// Incremental.c:596-603 的 re-add 循环就是逐盘走这一条，不是复用主设备那一份。
+fn disk_action_allows(
+    dev: (u32, u32),
+    metadata: Option<&str>,
+    want: u8,
+    notes: &mut String,
+) -> bool {
+    let entries = device_action_policy(dev, notes);
+    policy_action_allows(&entries, metadata, want)
 }
 
 /// super.c:load_super1() 命中哪个小版本就把 st->minor_version 设成几（super1.c:2208-2291），
@@ -2498,8 +3037,14 @@ fn map_parse(text: &str) -> Vec<MapEntry> {
     entries
 }
 
+/// mapfile.c:177-202 map_read() 的读取部分：map_add()（:63-76）是**头插**，所以交回的
+/// 链表是文件行的倒序 —— 候选的每个 map 消费者建模的都是上游那次 `for (me = map; …)`，
+/// 这里就直接倒着交（g151 Q3 实测：文件里 md122 在前，spare 仍挂到 md121）。写回时
+/// map_write()（:85-94）按链表序落盘，所以每读改写一轮文件就翻一次顺序，这也是上游行为。
 fn map_read_file() -> Vec<MapEntry> {
-    map_parse(&fs::read_to_string(MAP_PATH).unwrap_or_default())
+    let mut entries = map_parse(&fs::read_to_string(MAP_PATH).unwrap_or_default());
+    entries.reverse();
+    entries
 }
 
 /// mapfile.c:177-194 map_read()：文件打不开（不存在、无权限）时先 RebuildMap() 再读
@@ -3902,6 +4447,101 @@ fn block_dev_label(major: u32, minor: u32) -> Option<String> {
 
 fn block_dev_path(major: i32, minor: i32) -> Option<String> {
     block_dev_label(major.max(0) as u32, minor.max(0) as u32).map(|label| format!("/dev/{label}"))
+}
+
+/// lib.c:219 add_dev()：把 /dev 树里每一个 S_IFBLK（含指向块设备的符号链接）记成
+/// (原始路径, major, minor)。nftw 走 FTW_PHYS——只下钻真实目录，指向目录的符号链接
+/// 不跟进，但符号链接本身会被 stat 解析后判定。/dev 自身若是符号链接，上游改扫
+/// "/dev/."（lib.c:296）再把名字里的多点剥掉（lib.c:232 `strcpy(n+4, name+6)`）。
+fn dev_block_entries() -> Vec<(String, u32, u32)> {
+    let mut out = Vec::new();
+    let root = if fs::symlink_metadata("/dev")
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        "/dev/."
+    } else {
+        "/dev"
+    };
+    let mut stack: Vec<PathBuf> = vec![PathBuf::from(root)];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            // DirEntry::file_type 走 lstat：真实目录才下钻，符号链接目录不跟（FTW_PHYS）。
+            if entry
+                .file_type()
+                .map(|file_type| file_type.is_dir())
+                .unwrap_or(false)
+            {
+                stack.push(path);
+                continue;
+            }
+            let Ok(metadata) = fs::metadata(&path) else {
+                continue;
+            };
+            if !metadata.file_type().is_block_device() {
+                continue;
+            }
+            let Ok(number) = DeviceNumber::from_rdev(metadata.rdev()) else {
+                continue;
+            };
+            let name = path.to_string_lossy().into_owned();
+            let name = match name.strip_prefix("/dev/./") {
+                Some(tail) => format!("/dev/{tail}"),
+                None => name,
+            };
+            out.push((name, number.major, number.minor));
+        }
+    }
+    out
+}
+
+/// lib.c:276 map_dev_preferred()：同一 MAJ:MIN 有多个 /dev 名字时，落在 /dev/md/ 下或
+/// 命中 prefer 子串的进 preferred 桶，其余进 regular 桶，各取最短；preferred 非空优先
+/// 返回，否则 regular；create 且两桶皆空回落 "MAJ:MIN"。major/minor 都是 0 直接 NULL。
+/// prefer 传上游包好斜杠的 "/值/"（mdadm.c:170）。
+fn map_dev_preferred(major: i32, minor: i32, create: bool, prefer: Option<&str>) -> Option<String> {
+    if major == 0 && minor == 0 {
+        return None;
+    }
+    select_dev_name(&dev_block_entries(), major, minor, create, prefer)
+}
+
+/// map_dev_preferred 的纯选择部分（把 /dev 扫描结果喂进来，便于单测）。
+fn select_dev_name(
+    entries: &[(String, u32, u32)],
+    major: i32,
+    minor: i32,
+    create: bool,
+    prefer: Option<&str>,
+) -> Option<String> {
+    let mut regular: Option<String> = None;
+    let mut preferred: Option<String> = None;
+    for (name, mj, mn) in entries {
+        if *mj != major as u32 || *mn != minor as u32 {
+            continue;
+        }
+        let hit = name.starts_with("/dev/md/") || prefer.is_some_and(|sub| name.contains(sub));
+        let slot = if hit { &mut preferred } else { &mut regular };
+        if slot
+            .as_ref()
+            .map_or(true, |current| name.len() < current.len())
+        {
+            *slot = Some(name.clone());
+        }
+    }
+    if create && regular.is_none() && preferred.is_none() {
+        regular = Some(format!("{major}:{minor}"));
+    }
+    preferred.or(regular)
+}
+
+/// 把 --prefer 的裸值折成上游 map_dev_preferred 认的 "/值/" 形态（mdadm.c:170）。
+fn prefer_pattern(command: &MdCommand) -> Option<String> {
+    command.option("--prefer").map(|value| format!("/{value}/"))
 }
 // 事件输出：上游 alert() 无条件 pr_err() 写 stderr，再按需投递邮件、调用 program、写 syslog。
 struct MonitorReporter {
@@ -7503,12 +8143,21 @@ const FORCED_SB_BYTES: usize = 4096;
 /// 上游 `-e/--metadata` 指定的强制布局：super1.c:match_metadata_desc1 只认
 /// 1.0/1.1/1.2（含 1.00/1.01/1.02 与 default），super0.c:match_metadata_desc0 只认
 /// 0/0.90/0.91/0.9/0.swap；其它拼写（imsm/ddf/no）候选没有对应实现，退回 guess_super 的判定。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ForcedLayout {
     /// 1.x 的 minor_version；-1 是 `-e 1`，按 0→1→2 逐个试。
     Super1(i32),
     /// 0.x 的 minor_version：9 是 `-e 0.9`/`0.swap`（先换字节序），90/91 是原序。
     Super0(i32),
+}
+
+impl ForcedLayout {
+    /// `st->minor_version`：-1 是“还没定”，array_try_spare 的那道元数据门对它是关的。
+    fn minor(&self) -> i32 {
+        match self {
+            ForcedLayout::Super1(minor) | ForcedLayout::Super0(minor) => *minor,
+        }
+    }
 }
 
 /// 上游 load_super0()/load_super1() 的三态返回：读到、设备级失败（不再试其它
@@ -7960,6 +8609,12 @@ struct AssembleUpdateEnv<'a> {
     /// c->invalid_backup（mdadm.c:2214 OptionInvalidBackup）：Assemble.c:700-705 只有
     /// 它在场时才把 revert-reshape 换成 NOBACKUP 变体。
     invalid_backup: bool,
+    /// c->homecluster（mdadm.c:621-627 O(ASSEMBLE, ClusterName)），Assemble.c:695 把它交给
+    /// write_bitmap 的 NameUpdate；只给 --update=home-cluster 不给它时是 NULL。
+    cluster_name: Option<&'a str>,
+    /// c->nodes（mdadm.c:615-623 O(ASSEMBLE, Nodes)，已经过 “<2 就 exit(2)” 的检查），
+    /// Assemble.c:698 把它交给 write_bitmap 的 NodeNumUpdate。
+    nodes: u32,
     notes: Vec<String>,
 }
 
@@ -7994,6 +8649,199 @@ fn bitmap_super_geometry(file: &File, offset: u64) -> Option<(u64, u32)> {
     let word = |base: usize| u32::from_le_bytes(header[base..base + 4].try_into().unwrap());
     let quad = |base: usize| u64::from_le_bytes(header[base..base + 8].try_into().unwrap());
     Some((quad(40), word(52)))
+}
+
+/// super1.c:2682 `enum bitmap_update` 里 Assemble.c:694-699 会递给 write_bitmap1 的两个
+/// 取值（其它 bitmap_update 都来自 create/grow 的位图路径，候选不走这一支）。
+enum BitmapUpdate {
+    /// --update=home-cluster：`tst->cluster_name = c->homecluster`，只换 bms->cluster_name。
+    Name(Option<String>),
+    /// --update=nodes：`tst->nodes = c->nodes`，改 bms->nodes（往上调要先查位图区够不够）。
+    Nodes(u32),
+}
+
+/// bitmap.c:369 IsBitmapDirty()：从 0 号节点槽起逐槽读位图，任一槽数出脏位就是 1；
+/// 打开失败、读不满 256 字节、magic 不对都走上游那条 `return -1`。super1.c:1362 要的
+/// 是 `!IsBitmapDirty(devname)`，两种情况都得折成这里的 true。循环上界跟着每一槽自己
+/// 的 bms->nodes（上游在循环体里把 `sb` 指到最新那份 info 上，VM g168 实测）。
+fn is_bitmap_dirty(file: &File, superblock: &Superblock) -> bool {
+    let (Some(position), Some(first)) = (
+        superblock.internal_bitmap_position(),
+        superblock.bitmap_header.as_ref(),
+    ) else {
+        // 上游这时在 bitmap_file_open() 里就返 -1（顺带一句 “doesn't have bitmap”）。
+        return true;
+    };
+    let word = |bytes: &[u8], base: usize| {
+        u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap_or([0; 4]))
+    };
+    let quad = |bytes: &[u8], base: usize| {
+        u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap_or([0; 8]))
+    };
+    // locate_bitmap1 的槽距永远取自 0 号槽那份 bms，且按 4096 边界算（super1.c:2672-2676）。
+    let stride = calc_bitmap_size(quad(first, 40), word(first, 52), 4096);
+    let mut nodes = word(first, BITMAP_NODES_OFFSET);
+    let mut slot = 0u32;
+    while slot < nodes {
+        let offset = position + stride * u64::from(slot);
+        let block = aligned_read(file, offset, BITMAP_READ_BYTES).unwrap_or_default();
+        if block.len() < BITMAP_SUPER_BYTES || word(&block, 0) != BITMAP_MAGIC {
+            return true;
+        }
+        // bitmap_fd_read(fd, 0) 只在 sync_size/chunksize 都有值时才数脏位（bitmap.c:132）。
+        let (sync_size, chunksize) = (quad(&block, 40), word(&block, 52));
+        if sync_size != 0 && chunksize != 0 {
+            let total = (sync_size * 512 + u64::from(chunksize) - 1) / u64::from(chunksize);
+            let (dirty, _, _) = bitmap_dirty_bits(file, offset, &block, total);
+            if dirty != 0 {
+                return true;
+            }
+        }
+        nodes = word(&block, BITMAP_NODES_OFFSET);
+        slot += 1;
+    }
+    false
+}
+
+/// super1.c:2682-2819 write_bitmap1()。Assemble.c:694-699 在 --update=home-cluster /
+/// --update=nodes 时跳过 update_super1 直接调它：先改 load_super1 读进超级块页尾部那份
+/// bitmap_super，再沿 locate_bitmap1(0) 把每个节点槽整段重写（0 号槽全 0xFF、其余槽全
+/// 0x00，每槽开头 256 字节都是那份新 bitmap_super）。
+/// Ok 交回（新的位图头, 上游已经打出去的 stderr）；Err 只带 stderr，对应 pr_err 之后的
+/// -EINVAL / -ENOMEM —— 两个都不是 -1，Assemble.c:712 不会补那句 not-understood。
+fn write_bitmap1(
+    file: &File,
+    superblock: &Superblock,
+    update: BitmapUpdate,
+) -> std::result::Result<([u8; BITMAP_SUPER_BYTES], String), String> {
+    let word = |bytes: &[u8], base: usize| {
+        u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap_or([0; 4]))
+    };
+    let quad = |bytes: &[u8], base: usize| {
+        u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap_or([0; 8]))
+    };
+    // 没有位图头时上游拿的是那块没被 load_super1 填过的缓冲区，实测是全 0 的新页。
+    let mut header = superblock
+        .bitmap_header
+        .unwrap_or([0u8; BITMAP_SUPER_BYTES]);
+    let mut notes = String::new();
+    let version = word(&header, BITMAP_VERSION_OFFSET);
+    match update {
+        BitmapUpdate::Name(name) => {
+            // super1.c:2694-2701：只给了 --update=home-cluster 而没给 --home-cluster 时
+            // st->cluster_name 是 NULL，memset/strncpy 都不走，位区照样重写（g170 V1）。
+            if let Some(name) = name {
+                let bytes = name.as_bytes();
+                header[BITMAP_CLUSTER_NAME_OFFSET..BITMAP_CLUSTER_NAME_OFFSET + 64].fill(0);
+                // strncpy(dst, src, 64) 之后再 dst[63] = '\0'，等价于最多抄 63 字节。
+                let len = bytes.len().min(63);
+                header[BITMAP_CLUSTER_NAME_OFFSET..BITMAP_CLUSTER_NAME_OFFSET + len]
+                    .copy_from_slice(&bytes[..len]);
+            }
+        }
+        BitmapUpdate::Nodes(want) => {
+            if superblock.minor != 2 && version == BITMAP_MAJOR_CLUSTERED {
+                // super1.c:2704-2709：1.0/1.1 上的 cluster 位图直接退回 -EINVAL（g170 V7）。
+                notes.push_str("mdadm: Warning: cluster md only works with superblock 1.2\n");
+                return Err(notes);
+            }
+            let nodes = word(&header, BITMAP_NODES_OFFSET);
+            if version == BITMAP_MAJOR_CLUSTERED {
+                if want == 1 {
+                    // super1.c:2710-2714。mdadm.c:615 已把 --nodes 限到 >=2，这一支 CLI
+                    // 进不来，候选只是把语义守住。
+                    notes.push_str("mdadm: Warning: cluster-md at least needs two nodes\n");
+                    return Err(notes);
+                }
+                if want != 0 && want < nodes {
+                    // super1.c:2721-2728：节点数没往上调就不查空间，只改 nodes（g170 V5）。
+                    header[BITMAP_NODES_OFFSET..BITMAP_NODES_OFFSET + 4]
+                        .copy_from_slice(&want.to_le_bytes());
+                } else if want != 0 {
+                    // super1.c:2740-2755：每节点一份位图，先看 data_offset-super_offset 背不背得动。
+                    let per_node = calc_bitmap_size(quad(&header, 40), word(&header, 52), 4096);
+                    let total = superblock
+                        .data_offset
+                        .saturating_sub(superblock.super_offset)
+                        .saturating_mul(512)
+                        .saturating_sub(4096);
+                    if per_node.saturating_mul(u64::from(want)) > total {
+                        notes.push_str(&format!(
+                            "mdadm: Warning: The max num of nodes can't exceed {}\n",
+                            if per_node == 0 { 0 } else { total / per_node }
+                        ));
+                        return Err(notes);
+                    }
+                    header[BITMAP_NODES_OFFSET..BITMAP_NODES_OFFSET + 4]
+                        .copy_from_slice(&want.to_le_bytes());
+                }
+                // want == 0 落 super1.c:2715-2720 的 break：位图头不动，位区照样重写。
+            } else if want != 0 {
+                // super1.c:2729-2736：非 clustered 位图只报一句警告，nodes 不动，然后
+                // 照样把整段位区重写成全脏（g170 V3 的 13 个脏位与 events 增量都来自这里）。
+                notes.push_str(
+                    "mdadm: Warning: --nodes option is only suitable for clustered bitmap\n",
+                );
+            }
+        }
+    }
+    // super1.c:2769-2772：locate_bitmap1(0) 只看特征位（load_super1 读不到位图时已经就地
+    // 清过），失败就是一句 Error: Invalid bitmap + -EINVAL，位区一个字都不写。
+    let position = match superblock.internal_bitmap_position() {
+        Some(position) if superblock.bitmap_header.is_some() => position,
+        _ => {
+            notes.push_str("mdadm: Error: Invalid bitmap\n");
+            return Err(notes);
+        }
+    };
+    // super1.c:2782-2812：每一槽写 calc_bitmap_size(bms, boundary) 字节，boundary 按
+    // bitmap_offset 有没有 8 扇区对齐取 512/4096；槽与槽之间是 awrite 推着文件偏移走的，
+    // 所以间距也是 length 而不是 locate_bitmap1 那个 4096 边界的 stride（两者对不到一块时
+    // 故意照抄上游）。
+    let boundary = if (superblock.bitmap_offset as u32) & 7 != 0 {
+        512
+    } else {
+        4096
+    };
+    let length = calc_bitmap_size(quad(&header, 40), word(&header, 52), boundary) as usize;
+    let nodes = word(&header, BITMAP_NODES_OFFSET);
+    let mut slot = 0u32;
+    loop {
+        // super1.c:2776-2781：只有 0 号槽整片置脏（装配后由它做一次全量 resync），其余槽
+        // 清零；每槽开头的 256 字节都是刚改好的那份 bitmap_super。
+        let mut payload = vec![if slot == 0 { 0xffu8 } else { 0x00u8 }; length];
+        payload[..BITMAP_SUPER_BYTES].copy_from_slice(&header);
+        if aligned_write(file, position + (length as u64) * u64::from(slot), &payload).is_err() {
+            // super1.c:2806-2809 的 -2：写不满同样不补 not-understood。
+            return Err(notes);
+        }
+        slot += 1;
+        // super1.c:2815 `while (++i < bms->nodes)`：nodes==0（非集群位图）时只写 0 号槽。
+        if slot >= nodes {
+            break;
+        }
+    }
+    let _ = file.sync_all();
+    Ok((header, notes))
+}
+
+/// super0.c:1219-1266 write_bitmap0()。与 1.x 不同，它连 `enum bitmap_update` 的取值都不
+/// 看，也不管盘上到底有没有位图：固定从尾部超级块之后 4KiB 起写满 60KiB（首页开头 256
+/// 字节抄 load_super0 缓冲区里那份 bitmap_super，其余全 0xFF）。VM g170 V10/V11：0.90 上
+/// `--update=nodes` 与 `--update=home-cluster` 的落盘字节一致，且没位图时照样写、照样退 0。
+/// 后面紧接的 store_super0（super0.c:908-915）只在 BITMAP_PRESENT 还开着且 magic 对得上时
+/// 把首页那 4KiB 再原样覆回去。super0.c:1228-1233 那两道尺寸门在调用方已经过了
+/// （super_offset_sectors 为 None 时根本读不到 0.90 超级块），这里只剩写不满返 false。
+fn write_bitmap0(file: &File, page: &[u8], super_start: u64) -> bool {
+    let mut payload = vec![0xffu8; 60 * 1024];
+    // super0.c:1250-1251：只往第一页的开头抹 bitmap_super_t 那 256 字节，循环里重填 0xFF
+    // 时不再补它，所以后面的 58KiB 是纯 0xFF。
+    let take = BITMAP_SUPER_BYTES.min(page.len());
+    payload[..take].copy_from_slice(&page[..take]);
+    let written = aligned_write(file, super_start * 512 + SUPERBLOCK_SIZE as u64, &payload)
+        .is_ok_and(|count| count == payload.len());
+    let _ = file.sync_all();
+    written
 }
 
 /// Assemble.c:649-740 的 `if (c->update)` 分支：create_mddev 之后、set_array_info 之前，
@@ -8036,6 +8884,11 @@ fn apply_assemble_update(
         md_minor,
         verbose: verbosity(command),
         invalid_backup: command.is_flag("--invalid-backup"),
+        cluster_name: command.option("--homecluster"),
+        nodes: command
+            .option("--nodes")
+            .and_then(|text| text.parse::<u32>().ok())
+            .unwrap_or(0),
         notes: Vec::new(),
     };
     let mut bitmap_done = false;
@@ -8592,21 +9445,32 @@ fn update_member_super1(
         })
     };
     if !byteorder {
-        // 上游有分支、候选还没接的取值：cluster 专用的 nodes/home-cluster，以及
-        // revert-reshape 真要靠备份文件搬数据时（Grow.c:4791-4950），那一支在
+        // Assemble.c:694-699：cluster 专用的两个取值跳过 update_super1，只调 write_bitmap1；
+        // revert-reshape 真要靠备份文件搬数据时（Grow.c:4791-4950）那一支在
         // reshape_restore_check 里报缺口。
-        match env.value {
-            "nodes" => return MemberUpdate::Gap,
-            "home-cluster" => {
-                // write_bitmap1 的 NameUpdate 只往缓冲区里新 cluster_name，真正会碰磁盘
-                // 的是 super1.c:2765-2768：locate_bitmap1 对没有内部位图的盘返 -1 →
-                // pr_err("Error: Invalid bitmap") → -EINVAL（不是 -1，不补 not-understood）。
-                if matches!(locate_bitmap_area(file), BitmapLocation::At { .. }) {
-                    return MemberUpdate::Gap;
-                }
-                return MemberUpdate::Aborted("mdadm: Error: Invalid bitmap\n".into());
+        let bitmap_update = match env.value {
+            "home-cluster" => Some(BitmapUpdate::Name(env.cluster_name.map(str::to_string))),
+            "nodes" => Some(BitmapUpdate::Nodes(env.nodes)),
+            _ => None,
+        };
+        if let Some(update) = bitmap_update {
+            let devname = member.path.display().to_string();
+            let notes = match write_bitmap1(file, &current, update) {
+                Err(notes) => return MemberUpdate::Aborted(notes),
+                Ok((_, notes)) => notes,
+            };
+            if !notes.is_empty() {
+                env.notes.push(notes);
             }
-            _ => {}
+            // err>=0：Assemble.c:728-730 接着 store_super1。super1.c:1820-1829 还会把缓冲区
+            // 里那份 bitmap_super 的 256 字节抄回 0 号槽，内容与刚才写的一致，候选的
+            // write_to_file 只重存超级块页，净效果相同。
+            if current.write_to_file(file).is_err() {
+                env.notes.push(format!(
+                    "mdadm: Could not re-write superblock on {devname}.\n"
+                ));
+            }
+            return MemberUpdate::Done;
         }
         if kind.is_none() {
             // super1.c 的 switch 没这个分支（bitmap/sparc2.2/super-minor/summaries/
@@ -8639,6 +9503,11 @@ fn update_member_super1(
         devname: &devname,
         label: env.value,
         bitmap: bitmap_geometry,
+        // super1.c:1361-1365：只有 --update=no-bitmap 会读位图版本与脏位，其余取值不必
+        // 逐槽去读盘。
+        bitmap_version: current.bitmap_version(),
+        bitmap_dirty: matches!(kind, Some(AssembleUpdate::NoBitmap))
+            && is_bitmap_dirty(file, &current),
         device_sectors: block_size_sectors(file).unwrap_or(0),
     };
     // Assemble.c:692-693：--update=byteorder 不走 update_super，err=0 直接 store，
@@ -8777,9 +9646,27 @@ fn update_member_super0(
                 "mdadm: No active reshape to revert on {devname}\n"
             ));
         }
-        // nodes/home-cluster 走 write_bitmap0（super0.c:1219-1266），它连 bitmap_update
-        // 的取值都不看，整片位图区按缓冲区重写，候选的 cluster-md 还没接。
-        "nodes" | "home-cluster" => return MemberUpdate::Gap,
+        // Assemble.c:694-699：这两个取值在 0.90 上走 write_bitmap0（super0.c:1219-1266）。
+        // 它不看 update 取值、不看位图在不在，固定重写 60KiB；err>=0 才接着 store_super0，
+        // 而 update_super0 根本没被调过，超级块与位图页都是原样重存。
+        "nodes" | "home-cluster" => {
+            // super0.c:1262-1264 的 `towrite != 0` 就是 rv=-2：不补 not-understood，直接
+            // 放弃装配。
+            if !write_bitmap0(file, &page, super_start) {
+                return MemberUpdate::Aborted(String::new());
+            }
+            let tail = if bitmap_present && page.len() == SUPERBLOCK_SIZE {
+                page.clone()
+            } else {
+                Vec::new()
+            };
+            if current.write_to_file(file, sectors, &tail).is_err() {
+                env.notes.push(format!(
+                    "mdadm: Could not re-write superblock on {devname}.\n"
+                ));
+            }
+            return MemberUpdate::Done;
+        }
         // super0.c:506 的 homehost 换算要有 c->homehost 才成立，否则 update 仍是
         // UOPT_HOMEHOST，switch 没这一支 → rv=-1。
         "homehost" if env.homehost.is_none() => return MemberUpdate::NotUnderstood(String::new()),
@@ -8876,6 +9763,46 @@ struct AssemblyScope {
     /// ARRAY 行写了 auto= 时用它顶掉命令行 --auto（mdadm.c:1722-1723 的
     /// `if (a->autof == 0) a->autof = c.autof` 反过来就是：行里有值优先）。
     autof: Option<i32>,
+}
+
+/// Assemble.c:488-499 的 `tmpdev->used = 3`：set_uuid 全 0 的超级块不能定阵，只能在
+/// select_devices 末尾（Assemble.c:580-603）按成员合并出来的域集决定去留。候选拿这个
+/// 结构暂存这类盘，身份、路径与探测到的超级块都留着，收下时直接入成员组。
+struct FloatingSpare {
+    identity: PathBuf,
+    path: PathBuf,
+    superblock: Superblock,
+    metadata: &'static str,
+}
+
+/// util.c:692-724 stat_is_blkdev()：路径 stat 得着且是块设备才给出 (maj,min)。
+/// Assembling 末尾那道域门（Assemble.c:584）就是拿它先把“根本 stat 不到/不是块设备”的
+/// 备盘判成 used=2。
+fn stat_block_numbers(path: &Path) -> Option<(u32, u32)> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.file_type().is_block_device() {
+        return None;
+    }
+    let numbers = DeviceNumber::from_rdev(metadata.rdev()).ok()?;
+    Some((numbers.major, numbers.minor))
+}
+
+/// Assemble.c:560-565 的收养门：没有任何盘给出阵列身份（`!st || !st->sb`，候选里就是
+/// groups 还空着）时，只有自动装配或 --uuid 显式写了全 0 才把全 0 set_uuid 的备盘直接
+/// 算成这台阵列的成员。g165 G 组（inargv=1、只给这块备盘、两条都不满足）走的是下面
+/// 的域门分支，最后由 Assemble.c:1461 静默返 2。
+fn floating_spare_adopted(auto_assem: bool, ident_uuid_zero: bool) -> bool {
+    auto_assem || ident_uuid_zero
+}
+
+/// Assemble.c:587-601 的域门发落表：命令行点名的盘（inargv）只排除“有域且域不符”
+/// （dt == 0），扫描到的盘必须实打实命中（dt == 1）。g164 的 A–F 六组就是这张表。
+fn floating_spare_kept(inargv: bool, dt: i8) -> bool {
+    if inargv {
+        dt != 0
+    } else {
+        dt == 1
+    }
 }
 
 /// config.c:1192-1214 match_oneof()：逗号分隔的 fnmatch(FNM_PATHNAME) 模式列表，任一
@@ -9702,6 +10629,8 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
     let mut seen_paths = BTreeSet::new();
     // Assemble.c:484 的锚点：本轮第一块通过全部前置检查的盘定下 st，也就定下这一台阵列。
     let mut anchor: Option<[u8; 16]> = None;
+    // Assemble.c:488-499 的 used=3：set_uuid 全 0 的盘，等域门（Assemble.c:580-603）发落。
+    let mut floating: Vec<FloatingSpare> = Vec::new();
     for (spelling, path) in candidates {
         let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         // Assemble.c:232 的 `if (tmpdev->used > 1) continue`：上一轮已经收下（1）、判死（2）
@@ -9834,6 +10763,23 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                 }
                 continue;
             }
+            // Assemble.c:483-486：第一块收下的盘定下 st，后面每一块都只按这一种布局
+            // 探测（`tst = dup_super(st)`），也因此不再走 AUTO 门。
+            committed.get_or_insert(layout);
+            // Assemble.c:488-499：set_uuid 全 0 的盘是浮动备盘（used=3），在 compare_super
+            // 之前就 goto loop —— 既不给阵列定身份（st->sb 依旧是 NULL），也不参加身份比对，
+            // 只能留给 select_devices 末尾那道域门（Assemble.c:580-603）。g165 的 H 组实测
+            // spare 排在真成员前面时上游照样装配成功，说明 st->sb==NULL 那一侧的
+            // compare_super 返回“合”，候选把锚点让给第一块 uuid 非零的盘即可。
+            if superblock.array_uuid == [0u8; 16] {
+                floating.push(FloatingSpare {
+                    identity,
+                    path,
+                    superblock,
+                    metadata: metadata_name,
+                });
+                continue;
+            }
             // Assemble.c:484 起：第一块收下的盘定下 st，compare_super 不合的盘在自动装配
             // 下原样留给下一轮（used 不变），非自动装配是硬错误（Assemble.c:531-540）。
             if scope.anchor {
@@ -9853,15 +10799,7 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                     Some(_) => {}
                 }
             }
-            // Assemble.c:483-486：第一块收下的盘定下 st，后面每一块都只按这一种布局
-            // 探测（`tst = dup_super(st)`），也因此不再走 AUTO 门。
-            committed.get_or_insert(layout);
-            // Assemble.c:489-497：uuid 全 0 的盘是悬浮备盘（used=3），锚点就算已经定在它
-            // 身上也不能靠它定义一台阵列。
-            if scope.anchor && superblock.array_uuid == [0u8; 16] {
-                scope.used.insert(identity);
-                continue;
-            }
+            // Assemble.c:542 的 tmpdev->used = 1：能走到这里就是身份也对得上的盘。
             let group = groups.entry(superblock.array_uuid).or_default();
             // kpartx 映射与内核分区节点可能指向同一成员，扫描时按设备 UUID 去重。
             if scanning
@@ -9884,6 +10822,77 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
             });
             // Assemble.c:542 的 tmpdev->used = 1：同一份 devlist 的下一轮要静默跳过它。
             scope.used.insert(identity);
+        }
+    }
+    // Assemble.c:560-603：浮动备盘的两道发落。先“收养”——没有任何盘给出真身份
+    // （`!st || !st->sb`）且是自动装配或 --uuid 显式写了全 0 时，备盘自己就是这台阵列的
+    // 成员（Assemble.c:566-579）；否则按成员合并出来的域集筛一遍（Assemble.c:580-601）。
+    if !floating.is_empty() {
+        let ident_uuid_zero = command
+            .option("--uuid")
+            .and_then(|value| parse_uuid(value).ok())
+            .is_some_and(|uuid| uuid == [0u8; 16]);
+        if groups.is_empty() && floating_spare_adopted(auto_assem, ident_uuid_zero) {
+            for spare in floating.drain(..) {
+                // Assemble.c:570-577 那次 dev_open+load_super 失败才退 used=2；候选的
+                // 超级块在探测阶段已经读到手，到这一步不会失败。
+                scope.used.insert(spare.identity);
+                groups.entry([0u8; 16]).or_default().push(AssemblyMember {
+                    path: spare.path,
+                    superblock: spare.superblock,
+                    metadata: spare.metadata,
+                });
+            }
+        } else {
+            // 域集只从 used==1 的成员合并（Assemble.c:546-550），候选的对应物就是本轮
+            // 那个锚点组；非 anchor 轮没有 anchor，才在“唯一组”上算 —— 多组本来就是
+            // 下面“指定设备属于多个阵列”那条例外，到不了这里。
+            let key = anchor.or_else(|| {
+                (groups.len() == 1).then(|| *groups.keys().next().expect("single group"))
+            });
+            if let Some(uuid) = key.filter(|uuid| groups.contains_key(uuid)) {
+                let layout_name = groups
+                    .get(&uuid)
+                    .and_then(|group| group.first())
+                    .map(|member| member.metadata)
+                    .unwrap_or("1.x");
+                let members: Vec<(u32, u32)> = groups
+                    .get(&uuid)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|member| stat_block_numbers(&member.path))
+                    .collect();
+                let domains =
+                    domain_from_array(members.iter().copied(), Some(layout_name), &mut probe_notes);
+                for spare in floating.drain(..) {
+                    // Assemble.c:584-586：stat_is_blkdev() 失败是 used=2（往后几轮都不重探），
+                    // 不是丢回 0。
+                    let Some(numbers) = stat_block_numbers(&spare.path) else {
+                        scope.used.insert(spare.identity);
+                        continue;
+                    };
+                    // Assemble.c:587-588 的 domain_test(domains, pol, NULL)：metadata 传
+                    // NULL，所以 path_policy() 末尾注入的那条 metadata=imsm 控制器域也算
+                    // 一份域（g164 的 C/D 两组就是钉这一条）。
+                    let entries = device_domain_policy(numbers, &mut probe_notes);
+                    let dt = domain_test(&domains, &entries, None);
+                    // Assemble.c:589-601：命令行点名的盘只要“不是域不符”（dt != 0）就留下，
+                    // 扫描到的盘必须实打实命中（dt == 1）；被丢掉的盘 used 回到 0，同一份
+                    // devlist 的下一轮还能重新探测，所以候选不写 scope.used。
+                    let keep = floating_spare_kept(inargv, dt);
+                    if !keep {
+                        continue;
+                    }
+                    scope.used.insert(spare.identity);
+                    if let Some(group) = groups.get_mut(&uuid) {
+                        group.push(AssemblyMember {
+                            path: spare.path,
+                            superblock: spare.superblock,
+                            metadata: spare.metadata,
+                        });
+                    }
+                }
+            }
         }
     }
     if groups.is_empty() {
@@ -10095,10 +11104,13 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
             configured.clear();
             // 下面几处提示都用 chosen，而 plan.members 会被逐台比对，先取出来。
             let chosen = plan.chosen.clone();
-            // ADD_NEW_DISK 失败会按 Assemble.c:1103-1107 扣这两个计数。
-            let mut available = plan.available;
+            // ADD_NEW_DISK 失败会按 Assemble.c:1103-1107 扣这两个计数。上游那两个是 C 的
+            // `unsigned int`（Assemble.c:1410），既拿 `%d` 打印又参与无符号比较，所以候选这边
+            // 用 u32 + wrapping 运算复刻：扣到负数就是 0xFFFFFFFF，显示成 “-1”，比较时又
+            // 大于一切正常盘数（g165 I 组只有浮动 spare 可收养，正是这条回绕）。
+            let mut available = plan.available as u32;
             let mut raid_disks = plan.raid_disks;
-            let mut spares = plan.spares;
+            let mut spares = plan.spares as u32;
             // RUN_ARRAY 失败文案里的 level 0 提示需要它（上游看的是 content->array.level，
             // 同样是从超级块汇总来的），下面会逐台比对 plan.members，先取出来。
             let mut level = plan
@@ -10214,10 +11226,10 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                 );
                 plan.raid_disks = raid_disks;
                 plan.slots = fresh.clone();
-                available = ok;
+                available = ok as u32;
                 plan.available = ok;
                 plan.rebuilding = rebuilding;
-                spares = spare;
+                spares = spare as u32;
                 // req_cnt 也来自重读的那份超级块（Assemble.c:1641 getinfo_super → 1172
                 // 的 content->array.working_disks）：revert 把 raid_disks 改小之后，期望
                 // 在役盘数跟着变小，否则 available >= expected 永不成立（VM g143 g4：上游
@@ -10265,8 +11277,8 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                     let (ok, rebuilding, spare, fresh) =
                         assembly_counts(&order, &plan.members, raid_disks);
                     slots = fresh;
-                    available = ok;
-                    spares = spare;
+                    available = ok as u32;
+                    spares = spare as u32;
                     plan.rebuilding = rebuilding;
                     plan.enough_clean = enough_slots(level, raid_disks, layout, true, &slots);
                     plan.enough_actual =
@@ -10389,9 +11401,9 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                     }
                     messages.push(note);
                     if position < raid_disks as usize * 2 || position == order.bestcnt {
-                        available = available.saturating_sub(1);
+                        available = available.wrapping_sub(1);
                     } else {
-                        spares = spares.saturating_sub(1);
+                        spares = spares.wrapping_sub(1);
                     }
                 } else if verbosity(command) > 0 {
                     // Assemble.c:1111-1118：最后的 replacement 后缀候选不建模（best[] 里
@@ -10414,9 +11426,13 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
             // 必须在上面的加盘循环之后，否则 --add 掉一台的成员盘会被计划期的 available
             // 蒙过去，本该 “need all 2 to start it (use --run to insist).” 的降级不启动
             // 变成直接 RUN_ARRAY（VM g90 A1/A3/A4、g91 N7）。
+            // Assemble.c:1253-1274 的 re-add 文案要排在 “has been started” 之后，但 ioctl
+            // 本身排在 raid6 的 sync_action=repair 之前，所以先把行收集在这里。
+            let mut readded: Vec<String> = Vec::new();
             let start = command.is_flag("--run")
                 || (plan.enough_actual
-                    && (available + plan.rebuilding >= plan.expected || start_partial_ok));
+                    && (available.wrapping_add(plan.rebuilding as u32) >= plan.expected as u32
+                        || start_partial_ok));
             if start {
                 // Assemble.c:1184-1196：reshape 在途、又不是“NEW_OFFSET 不用备份”那一种，
                 // 且 delta_disks<=0（关键区在末尾、还得靠备份才能做完）时，上游先卡
@@ -10493,11 +11509,58 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                 if let Some(reopened) = reopen_md_array(&name) {
                     file = reopened;
                 }
+                // Assemble.c:1253-1274：RUN_ARRAY 成功且 okcnt < raid_disks 时，把 best[]
+                // 里那些“没抬上来”的成员（`!devices[j].uptodate`）按各自的 `action=re-add`
+                // 门再 ADD_NEW_DISK 一次 —— 因事件数不够被内核拒掉的盘靠位图可以收回来，
+                // 收不回来的就变成 spare。只有 add_disk() 返 0 且 verbose>=0 才打
+                // “%s has been re-added.”。这一轮不跳过 chosen_drive（上游只跑 i<bestcnt，
+                // chosen_drive 加在 i==bestcnt 那一格）。
+                if available < raid_disks {
+                    let metadata = plan.members.first().map(|member| member.metadata);
+                    for slot in 0..order.bestcnt {
+                        let Some(index) = order.best[slot] else {
+                            continue;
+                        };
+                        if order.devices[index].uptodate {
+                            continue;
+                        }
+                        let Some(member) = plan.members.get(index) else {
+                            continue;
+                        };
+                        let devname = member.path.display().to_string();
+                        let numbers = DeviceNumber::from_path(&member.path)?;
+                        let mut notes = String::new();
+                        let allowed = disk_action_allows(
+                            (numbers.major, numbers.minor),
+                            metadata,
+                            ACT_RE_ADD,
+                            &mut notes,
+                        );
+                        // pol_new 的告警（几乎总是空，select_devices 那轮已经报过）排在
+                        // 启动文案之前，与上游的 stderr 行序一致。
+                        if !notes.is_empty() {
+                            messages.push(notes);
+                        }
+                        if !allowed {
+                            continue;
+                        }
+                        let disk = KernelDiskInfo {
+                            number: member.superblock.dev_number as i32,
+                            major: numbers.major as i32,
+                            minor: numbers.minor as i32,
+                            raid_disk: order.devices[index].raid_disk,
+                            state: order.devices[index].state,
+                        };
+                        if add_new_disk_error(&file, disk).is_ok() && verbosity(command) >= 0 {
+                            readded.push(format!("mdadm: {devname} has been re-added.\n"));
+                        }
+                    }
+                }
                 // Assemble.c:1274-1285：raid6 且“恰好缺一台 + 这一轮真抬过盘”时把
                 // sync_action 写成 repair。缺的那台留下的奇偶校验不能信，上游不是走
                 // recovery/check 而是整条带重算 parity；sysfs_set_str 的返回不校（上游只
                 // 判 sra 是否拿到）。VM g119 实测两侧的 sync_action/md 事件。
-                if level == 6 && was_forced && available + 1 == raid_disks as usize {
+                if level == 6 && was_forced && available.wrapping_add(1) == raid_disks {
                     let _ = write_sysfs(&name, "sync_action", "repair");
                 }
             }
@@ -10513,10 +11576,10 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                         line,
                         "mdadm: {} has been started with {} drive{}",
                         chosen,
-                        available,
+                        available as i32,
                         if available == 1 { "" } else { "s" }
                     );
-                    if available < raid_disks as usize {
+                    if available < raid_disks {
                         let _ = write!(line, " (out of {raid_disks})");
                     }
                     if plan.rebuilding > 0 {
@@ -10531,7 +11594,7 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                         let _ = write!(
                             line,
                             " and {} spare{}",
-                            spares,
+                            spares as i32,
                             if spares == 1 { "" } else { "s" }
                         );
                     }
@@ -10542,10 +11605,10 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                     line,
                     "mdadm: {} assembled from {} drive{}",
                     chosen,
-                    available,
+                    available as i32,
                     if available == 1 { "" } else { "s" }
                 );
-                if available != raid_disks as usize {
+                if available != raid_disks {
                     let _ = write!(line, " (out of {raid_disks})");
                 }
                 line.push_str(", but not started.\n");
@@ -10555,7 +11618,7 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                     line,
                     "mdadm: {} assembled from {} drive{}",
                     chosen,
-                    available,
+                    available as i32,
                     if available == 1 { "" } else { "s" }
                 );
                 if plan.rebuilding > 0 {
@@ -10570,7 +11633,7 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
                     let _ = write!(
                         line,
                         " and {} spare{}",
-                        spares,
+                        spares as i32,
                         if spares == 1 { "" } else { "s" }
                     );
                 }
@@ -10598,6 +11661,9 @@ fn assemble_scoped(command: &MdCommand, scope: &mut AssemblyScope) -> Result<Com
             }
             if !line.is_empty() {
                 messages.push(line);
+            }
+            for text in readded {
+                messages.push(text);
             }
             // Assemble.c:1919-1923：只有 rv==0（阵列真起来了）才 wait_for(chosen_name,
             // mdfd)，等 udev 按 map 里的名字把 /dev/md/<name> 建出来，等不到多一行
@@ -10988,8 +12054,10 @@ fn badblocks_report(file: &File, path: &Path, superblock: &Superblock) -> (Strin
 /// （CHUNK_BIT_OFFSET(chunk) = chunk + sizeof(bitmap_super_t)*8）。
 const BITMAP_MAGIC: u32 = 0x6d74_6962;
 const BITMAP_MAJOR_LO: u32 = 3;
-const BITMAP_MAJOR_CLUSTERED: u32 = 5;
 const BITMAP_SUPER_BYTES: usize = 256;
+// bitmap.h:150/165/166 的 version / nodes / cluster_name 偏移与 bitmap.h:14 的
+// BITMAP_MAJOR_CLUSTERED 都由 superblock.rs 统一持有（cluster_bitmap() 与
+// update_for_assemble 也要拿），这里不再抄一份。
 /// 上游 bitmap.c:120 bitmap_fd_read() 的读块大小（8192 对齐缓冲，兼作位图数据首块）。
 const BITMAP_READ_BYTES: usize = 8192;
 
@@ -11157,6 +12225,10 @@ enum BitmapLocation {
     At {
         offset: u64,
         swap_uuid: bool,
+        /// locate_bitmap1 对 node_num 的位移（扇区）：`calc_bitmap_size(bms, 4096) >> 9`，
+        /// bms 取的是 load_super1 从 0 号槽读回来的那份。super0.c:1198 locate_bitmap0 与
+        /// 裸位图文件路径都不看 node_num，这里是 0。
+        node_stride: u64,
     },
 }
 
@@ -11169,9 +12241,22 @@ fn locate_bitmap_area(file: &File) -> BitmapLocation {
         }
         let offset =
             ((superblock.super_offset as i64 + superblock.bitmap_offset as i64) << 9).max(0) as u64;
+        // 只有位图头真的读回来时上游才会拿它算槽距（load_super1 读不回来时直接清了特征位）。
+        let node_stride = superblock
+            .bitmap_header
+            .as_ref()
+            .map(|header| {
+                calc_bitmap_size(
+                    u64::from_le_bytes(header[40..48].try_into().unwrap()),
+                    u32::from_le_bytes(header[52..56].try_into().unwrap()),
+                    4096,
+                ) >> 9
+            })
+            .unwrap_or(0);
         return BitmapLocation::At {
             offset,
             swap_uuid: false,
+            node_stride,
         };
     }
     if matches!(Super0::read_optional_from_direct_file(file), Ok(Some(_))) {
@@ -11180,6 +12265,7 @@ fn locate_bitmap_area(file: &File) -> BitmapLocation {
             Some(offset) => BitmapLocation::At {
                 offset,
                 swap_uuid: true,
+                node_stride: 0,
             },
             None => BitmapLocation::Missing,
         };
@@ -11189,6 +12275,7 @@ fn locate_bitmap_area(file: &File) -> BitmapLocation {
     BitmapLocation::At {
         offset: 0,
         swap_uuid: true,
+        node_stride: 0,
     }
 }
 
@@ -11274,13 +12361,17 @@ fn examine_bitmap(command: &MdCommand) -> Result<CommandOutput> {
                 continue;
             }
         };
-        let (offset, swap_uuid) = match locate_bitmap_area(&file) {
+        let (offset, swap_uuid, node_stride) = match locate_bitmap_area(&file) {
             BitmapLocation::Missing => {
                 errors.push_str(&format!("mdadm: {name} doesn't have bitmap\n"));
                 failed = true;
                 continue;
             }
-            BitmapLocation::At { offset, swap_uuid } => (offset, swap_uuid),
+            BitmapLocation::At {
+                offset,
+                swap_uuid,
+                node_stride,
+            } => (offset, swap_uuid, node_stride),
         };
         // 上游 bitmap_fd_read() 一次读 8192 对齐字节：前 256 字节是 bitmap_super，
         // 同一块缓冲的尾部直接当作图位继续用。
@@ -11304,15 +12395,9 @@ fn examine_bitmap(command: &MdCommand) -> Result<CommandOutput> {
         let daemon_sleep = word(56);
         let write_behind = word(60);
         let nodes = word(68);
-        // cluster-md 位图需要逐节点重定位（locate_bitmap1 会读超级块页内嵌的
-        // bitmap_super 副本），候选不支持 cluster-md，这里先给明确结论。
-        if nodes != 0 {
-            return Err(RaidError::Unsupported(format!(
-                "原生后端暂不支持 --examine-bitmap 读取 cluster-md 位图（nodes={nodes}）"
-            )));
-        }
-        // bitmap_fd_read() 在不读位图数据时不报截断，顺序上它也早于后面的提示。
-        let counts = if sync_size != 0 && chunksize != 0 {
+        // bitmap_fd_read() 在 brief 下根本不读位图数据（bitmap.c:141），所以也不会报
+        // 截断；顺序上它早于后面的提示。
+        let counts = if !brief && sync_size != 0 && chunksize != 0 {
             let total = (sync_size * 512 + u64::from(chunksize) - 1) / u64::from(chunksize);
             let (dirty, read_bits, truncated) = bitmap_dirty_bits(&file, offset, &header, total);
             if truncated {
@@ -11364,9 +12449,12 @@ fn examine_bitmap(command: &MdCommand) -> Result<CommandOutput> {
             .collect::<Vec<_>>()
             .join(":");
         writeln!(output, "            UUID : {uuid_text}").ok();
-        writeln!(output, "          Events : {events}").ok();
-        writeln!(output, "  Events Cleared : {events_cleared}").ok();
-        writeln!(output, "           State : {}", bitmap_state_text(state)).ok();
+        // bitmap.c:304-308：集群位图的 events/state 只在 0 号槽那一段打，往后逐槽再打。
+        if nodes == 0 {
+            writeln!(output, "          Events : {events}").ok();
+            writeln!(output, "  Events Cleared : {events_cleared}").ok();
+            writeln!(output, "           State : {}", bitmap_state_text(state)).ok();
+        }
         writeln!(output, "       Chunksize : {}", human_chunksize(chunksize)).ok();
         writeln!(output, "          Daemon : {daemon_sleep}s flush period").ok();
         let write_mode = if write_behind != 0 {
@@ -11377,8 +12465,78 @@ fn examine_bitmap(command: &MdCommand) -> Result<CommandOutput> {
         writeln!(output, "      Write Mode : {write_mode}").ok();
         let human = human_size((sync_size * 512) as i64);
         writeln!(output, "       Sync Size : {}{human}", sync_size / 2).ok();
-        if !brief {
-            let (total, dirty) = counts;
+        if nodes == 0 {
+            if !brief {
+                let (total, dirty) = counts;
+                let percent = 100.0 * dirty as f64 / total.max(1) as f64;
+                writeln!(
+                    output,
+                    "          Bitmap : {total} bits (chunks), {dirty} dirty ({percent:.1}%)"
+                )
+                .ok();
+            }
+            continue;
+        }
+        // bitmap.c:329-362：cluster-md 的节点段。Cluster name 也是 %-64s，行尾那串空格
+        // 真在 stdout 上；名字取 0 号槽那份 bitmap_super。
+        writeln!(output, "   Cluster nodes : {nodes}").ok();
+        let cluster = &header[BITMAP_CLUSTER_NAME_OFFSET..BITMAP_CLUSTER_NAME_OFFSET + 64];
+        let cluster_len = cluster.iter().position(|byte| *byte == 0).unwrap_or(64);
+        let cluster = String::from_utf8_lossy(&cluster[..cluster_len]).into_owned();
+        writeln!(output, "    Cluster name : {cluster:<64}").ok();
+        // 槽距就是 locate_bitmap1(node_num) 的那一步，来自 0 号槽的 sync_size/chunksize
+        // 按 4096 边界算（super1.c:2670-2676）；0.90 与裸位图文件不看 node_num。
+        let stride = node_stride * 512;
+        for slot in 0..nodes {
+            let position = offset + stride * u64::from(slot);
+            let block = aligned_read(&file, position, BITMAP_READ_BYTES).unwrap_or_default();
+            if block.len() < BITMAP_SUPER_BYTES {
+                // 上游这时是 bitmap_fd_read() 返 NULL：stdout 那句“读不到”，不是打开失败。
+                writeln!(output, "   Unable to read bitmap on node: {slot}").ok();
+                continue;
+            }
+            let slot_word = |base: usize| {
+                u32::from_le_bytes(block[base..base + 4].try_into().unwrap_or([0; 4]))
+            };
+            let slot_quad = |base: usize| {
+                u64::from_le_bytes(block[base..base + 8].try_into().unwrap_or([0; 8]))
+            };
+            let slot_magic = slot_word(0);
+            if slot_magic != BITMAP_MAGIC {
+                // bitmap.c:341-342：这一句是一整行，与上面非集群那两句拼写不同。
+                errors.push_str(&format!(
+                    "mdadm: invalid bitmap magic 0x{slot_magic:x}, the bitmap file appears to be corrupted\n"
+                ));
+            }
+            let (slot_sync, slot_chunk) = (slot_quad(40), slot_word(52));
+            let slot_counts = if !brief && slot_sync != 0 && slot_chunk != 0 {
+                let total = (slot_sync * 512 + u64::from(slot_chunk) - 1) / u64::from(slot_chunk);
+                let (dirty, read_bits, truncated) =
+                    bitmap_dirty_bits(&file, position, &block, total);
+                if truncated {
+                    errors.push_str(&format!(
+                        "mdadm: WARNING: bitmap file is not large enough for array size {slot_sync}!\n\n"
+                    ));
+                    (read_bits, dirty)
+                } else {
+                    (total, dirty)
+                }
+            } else {
+                (0, 0)
+            };
+            writeln!(output, "       Node Slot : {slot}").ok();
+            writeln!(output, "          Events : {}", slot_quad(24)).ok();
+            writeln!(output, "  Events Cleared : {}", slot_quad(32)).ok();
+            writeln!(
+                output,
+                "           State : {}",
+                bitmap_state_text(slot_word(48))
+            )
+            .ok();
+            if brief {
+                continue;
+            }
+            let (total, dirty) = slot_counts;
             let percent = 100.0 * dirty as f64 / total.max(1) as f64;
             writeln!(
                 output,
@@ -12069,7 +13227,7 @@ fn detail_disk_slots(
 fn write_detail_member(
     output: &mut String,
     disk: &KernelDiskInfo,
-    path: Option<&Path>,
+    path: Option<&str>,
     info: &ArrayInfo,
 ) {
     use std::fmt::Write;
@@ -12104,7 +13262,7 @@ fn write_detail_member(
     });
     match path {
         Some(path) => {
-            let _ = write!(line, "   {}", path.display());
+            let _ = write!(line, "   {path}");
         }
         None if disk.major != 0 || disk.minor != 0 => line.push_str("   missing"),
         None => {}
@@ -12136,6 +13294,7 @@ fn format_detail(
     brief: bool,
     verbose: bool,
     no_devices: bool,
+    prefer: Option<&str>,
 ) -> Result<(String, i32)> {
     // 上游 Detail()（Detail.c:86/94）自己 open 并两次判定：打不开给 “cannot open %s: %s”，
     // 能打开但不是 md 阵列给 “%s does not appear to be an md device”，两者都 rv=1
@@ -12284,7 +13443,9 @@ fn format_detail(
             .count();
         let devices: Vec<String> = members
             .iter()
-            .filter_map(|member| member.path.as_ref().map(|path| path.display().to_string()))
+            .filter_map(|member| {
+                map_dev_preferred(member.disk.major, member.disk.minor, false, prefer)
+            })
             .collect();
         return Ok((
             brief_detail_line(
@@ -12503,6 +13664,12 @@ fn format_detail(
         let name_text: String = sb.name.chars().take(32).collect();
         write!(output, "              Name : {name_text}").ok();
         output.push_str(&local_host_note(&sb.name));
+        // super1.c:856-858：集群位图多一行 Cluster Name，%-64s 向右补到 64 列，句尾没有
+        // 换行，下一个 \n 是 UUID 那行自带的。单节点上 --assemble 会把盘上 bms->nodes
+        // 归零（VM g169/g170-V12 两侧一致），这一行只能靠 crafted 现场跑出来。
+        if let Some((_, name)) = sb.cluster_bitmap() {
+            write!(output, "\n      Cluster Name : {name:<64}").ok();
+        }
         writeln!(output, "\n              UUID : {}", sb.uuid_string()).ok();
         writeln!(output, "            Events : {}\n", sb.events).ok();
     } else if let Some(super0) = &member_super0 {
@@ -12518,7 +13685,7 @@ fn format_detail(
         }
         let slots = detail_disk_slots(&info, &members);
         let raid_slots = info.raid_disks.max(0) as usize * 2;
-        for (index, (disk, path)) in slots.iter().enumerate() {
+        for (index, (disk, _slot_path)) in slots.iter().enumerate() {
             if disk.major == 0 && disk.minor == 0 {
                 // 空槽：raid_disk 槽位对里的偶数槽要保留成 removed 行，其余跳过。
                 if index >= raid_slots || index % 2 == 1 {
@@ -12528,7 +13695,12 @@ fn format_detail(
             if index == raid_slots {
                 writeln!(output).ok();
             }
-            write_detail_member(&mut output, disk, path.as_deref(), &info);
+            write_detail_member(
+                &mut output,
+                disk,
+                map_dev_preferred(disk.major, disk.minor, false, prefer).as_deref(),
+                &info,
+            );
         }
     }
     Ok((output, health))
@@ -12710,6 +13882,8 @@ fn detail(command: &MdCommand) -> Result<CommandOutput> {
     let verbose = verbosity(command) > 0;
     // --no-devices 是上游模式无关标记（mdadm.c:150），只影响 detail 的成员输出。
     let no_devices = command.is_flag("--no-devices");
+    // --prefer 折成 "/值/"，交给 map_dev_preferred 决定成员/阵列显示名（lib.c:276）。
+    let prefer = prefer_pattern(command);
     if scanning || command.array().is_none() {
         // mdadm.c:1542-1549 + 1784-1827 misc_scan()：名单空就是静默退 0，没有“找不到
         // 阵列”的抱怨；某一台取不到节点只是打两句 stderr 后继续（不置 rv），
@@ -12726,7 +13900,7 @@ fn detail(command: &MdCommand) -> Result<CommandOutput> {
                     continue;
                 }
             };
-            match format_detail(&path, export, brief, verbose, no_devices) {
+            match format_detail(&path, export, brief, verbose, no_devices, prefer.as_deref()) {
                 Ok((text, code)) => {
                     output.push_str(&text);
                     health = health.max(code);
@@ -12755,7 +13929,7 @@ fn detail(command: &MdCommand) -> Result<CommandOutput> {
         });
     }
     let path = raw_array_path(command)?;
-    match format_detail(&path, export, brief, verbose, no_devices) {
+    match format_detail(&path, export, brief, verbose, no_devices, prefer.as_deref()) {
         Ok((output, health)) => Ok(CommandOutput {
             stdout: output,
             stderr: String::new(),
@@ -13568,12 +14742,112 @@ fn execute_spare(array_file: &File, plan: &SparePlan) -> Result<()> {
     Ok(())
 }
 
+/// super1.c:1484-1495 UOPT_DEVICESIZE 的纯逻辑：`--re-add --update=devicesize` 时，
+/// 先卡 `super_offset < data_offset` 门（1.0 不行，直接 break 不改写），否则把
+/// `sb->data_size` 重算成 `sectors - data_offset`。`sectors` 取自 super1.c:2341
+/// `misc->device_size`，即 `get_dev_size(fd) >> 9` 的 512 字节扇区数。返回 `true`
+/// 表示超级块发生了改写，上游对应 Manage.c:671-672 的 store_super；false 意味着
+/// 本函数什么也没干（update 不是 devicesize、或超级块在 1.0 位置上）。
+fn apply_readd_devicesize(superblock: &mut Superblock, sectors: u64, update: Option<&str>) -> bool {
+    if update != Some("devicesize") || superblock.super_offset >= superblock.data_offset {
+        return false;
+    }
+    superblock.data_size = sectors.saturating_sub(superblock.data_offset);
+    true
+}
+
+/// super1.c:1366-1427 UOPT_BBL/NO_BBL/FORCE_NO_BBL 的纯逻辑，接在
+/// `--re-add --update=bbl|no-bbl|force-no-bbl` 上（同 super1.c 的 update_super1，与
+/// assemble 路径 superblock.rs:update_for_assemble 的 Bbl/NoBbl/ForceNoBbl 同一套数学）。
+/// 返回 `(rewrite, note)`：上游这三个取值 update_super1 一律走到末尾 rv==0
+/// （super1.c:1613 重算 sb_csum 后 return 0），Manage.c:671 必 store_super → rewrite=true。
+/// NO_BBL 撞 active bbl（feature_map 有 BAD_BLOCKS 位）时只 pr_err
+/// “Cannot remove active bbl from %s”、字段全不动（super1.c:1414-1415 的 if 分支），note
+/// 带回这句；BBL 不改 feature_map（super1.c:1396-1399 只动 bblog_*），FORCE_NO_BBL
+/// 清 BAD_BLOCKS 位 + 归零 bblog_*（super1.c:1422-1427）。
+fn apply_readd_bbl(
+    superblock: &mut Superblock,
+    update: Option<&str>,
+    devname: &str,
+) -> (bool, Option<String>) {
+    match update {
+        Some("bbl") => {
+            // super1.c:1370-1382：bitmap 与 ppl 共用 bitmap_offset，取占位扇区数 bm_sectors。
+            let sb_offset = superblock.super_offset as i64;
+            let data_offset = superblock.data_offset as i64;
+            let mut bitmap_offset = 0i64;
+            let mut bm_sectors = 0i64;
+            if superblock.feature_map & FEATURE_BITMAP_OFFSET != 0 {
+                bitmap_offset = i64::from(superblock.bitmap_offset);
+                if let Some((sync_size, chunk_bytes)) = superblock.bitmap_geometry() {
+                    bm_sectors = (calc_bitmap_size(sync_size, chunk_bytes, 4096) >> 9) as i64;
+                }
+            } else if superblock.any_ppl_on() {
+                let (offset, size) = superblock.ppl_pair();
+                bitmap_offset = i64::from(offset);
+                bm_sectors = i64::from(size);
+            }
+            if sb_offset < data_offset {
+                // super1.c:1384-1399：1.1/1.2 把 bbl 放位图之后、至少留 32K，循环步进 8。
+                let mut bb_offset = sb_offset + 8;
+                if bm_sectors != 0 && bitmap_offset > 0 {
+                    bb_offset = bitmap_offset + bm_sectors;
+                }
+                while bb_offset < sb_offset + 8 + 32 * 2 && bb_offset + 16 <= data_offset {
+                    bb_offset += 8;
+                }
+                if bb_offset + 8 <= data_offset {
+                    superblock.bblog_size = 8;
+                    superblock.bblog_offset = bb_offset as i32;
+                }
+            } else {
+                // super1.c:1400-1410：1.0 超级块在数据后，空间够就把 bbl 塞到超级块前 8 扇区。
+                let space = if bm_sectors != 0 && bitmap_offset < 0 {
+                    -bitmap_offset - bm_sectors
+                } else {
+                    sb_offset - data_offset - superblock.data_size as i64
+                };
+                if space >= 8 {
+                    superblock.bblog_size = 8;
+                    superblock.bblog_offset = -8;
+                }
+            }
+            (true, None)
+        }
+        Some("no-bbl") => {
+            if superblock.feature_map & FEATURE_BAD_BLOCKS != 0 {
+                // super1.c:1414-1415：只报错，bblog_* 与 feature_map 都不动。
+                (
+                    true,
+                    Some(format!("Cannot remove active bbl from {devname}")),
+                )
+            } else {
+                superblock.bblog_size = 0;
+                superblock.bblog_shift = 0;
+                superblock.bblog_offset = 0;
+                (true, None)
+            }
+        }
+        Some("force-no-bbl") => {
+            // super1.c:1422-1427：恒清 BAD_BLOCKS 位 + 归零 bblog_*。
+            superblock.feature_map &= !FEATURE_BAD_BLOCKS;
+            superblock.bblog_size = 0;
+            superblock.bblog_shift = 0;
+            superblock.bblog_offset = 0;
+            (true, None)
+        }
+        _ => (false, None),
+    }
+}
+
 fn prepare_readd(
     array_file: &File,
     path: &Path,
     members: &[KernelMember],
     base: &Superblock,
     flags: MemberFlags,
+    update: Option<&str>,
+    array_name: &str,
 ) -> Result<Option<ReaddPlan>> {
     let target_file = open_block_readonly(path)?;
     let numbers = DeviceNumber::from_path(path)?;
@@ -13629,6 +14903,18 @@ fn prepare_readd(
     }
     let mut superblock = superblock;
     superblock.devflags = flags.apply_devflags(superblock.devflags);
+    // Manage.c:642-678 只在 update/writemostly/failfast 三类之一不为空时走
+    // dev_open(O_RDWR) + update_super + store_super。super1.c:1484-1495 的 UOPT_DEVICESIZE
+    // 门：super_offset < data_offset（否则 1.0 会踩到 super 自己的地盘，直接 break），
+    // 然后把 sb->data_size 改写成 misc->device_size - data_offset。misc->device_size 在
+    // load_super1（super1.c:2341）里由 get_dev_size(fd) >> 9 填进来，就是整盘的
+    // 512 字节扇区数，候选同一取法就是上面已拿到的 `sectors`。其它三个取值 bbl/no-bbl/
+    // force-no-bbl 只改 bblog_*、与 super_offset/data_offset 无相关，N3 单独接。
+    let update_rewrite = apply_readd_devicesize(&mut superblock, sectors, update);
+    // N3：devicesize 与 bbl/no-bbl/force-no-bbl 互斥（update 只能是一个值），devicesize
+    // 命中时 apply_readd_bbl 直接走 `_` 支返 (false, None)，反之亦然。
+    let (bbl_rewrite, note) = apply_readd_bbl(&mut superblock, update, array_name);
+    let update_rewrite = update_rewrite || bbl_rewrite;
     superblock.refresh_checksum();
     let disk = KernelDiskInfo {
         number: superblock.dev_number as i32,
@@ -13645,11 +14931,17 @@ fn prepare_readd(
         superblock,
         disk,
         remove_faulty,
-        rewrite: !flags.is_empty(),
+        rewrite: !flags.is_empty() || update_rewrite,
+        note,
     }))
 }
 
-fn execute_readd(array_file: &File, plan: &ReaddPlan, force: bool) -> Result<ReaddAttempt> {
+fn execute_readd(
+    array_file: &File,
+    plan: &ReaddPlan,
+    force: bool,
+    name: &str,
+) -> Result<ReaddAttempt> {
     if plan.remove_faulty {
         // Manage.c:1603-1605 的 disposition 'F'：先热删故障盘，但上游丢掉返回值，
         // 删不动也继续往下走 dev_open + ADD_NEW_DISK。
@@ -13676,11 +14968,11 @@ fn execute_readd(array_file: &File, plan: &ReaddPlan, force: bool) -> Result<Rea
         drop(target_file);
     }
     if let Err(error) = add_new_disk_error(array_file, plan.disk) {
-        // Manage.c:686-692：只有 ENOMEM/EROFS 算硬失败，其余一律 skip_re_add。
+        // Manage.c:686-692：只有 ENOMEM/EROFS 算硬失败，其余一律 skip_re_add。文案用
+        // dv->devname 的原拼写（`--manage --add 7:21` 就是 “7:21”，不是 /dev/block 节点）。
         if matches!(error.raw_os_error(), Some(libc::ENOMEM) | Some(libc::EROFS)) {
             return Ok(ReaddAttempt::Failed(format!(
-                "mdadm: add new device failed for {}: {}",
-                plan.path.display(),
+                "mdadm: add new device failed for {name}: {}",
                 crate::md_ioctl::strerror(&error)
             )));
         }
@@ -13710,23 +15002,28 @@ fn manage_add(
     flags: MemberFlags,
     force: bool,
     spare_only: bool,
+    update: Option<&str>,
+    array_name: &str,
 ) -> Result<ManageChange> {
     ensure_redundant_array(info)?;
     validate_member_flags(info, flags)?;
-    let path = device_path(value);
+    // Incremental.c:1012 交给 Manage_subdevs 的 devname 是 “%d:%d”，上游靠 dev_open()
+    // （util.c:1076-1111）mknod 临时节点才开得动；`--re-add missing` 展开出来的名字同样是
+    // 这种写法。所以这里和 manage_readd 一样走 selector_path()：号码写法落到 devtmpfs 维护
+    // 的 /dev/block/<maj>:<min>，其余仍是 device_path() 的 /dev 补全。
+    let path = selector_path(value);
     let base = array_base_superblock(members)?;
     // disposition 'a' 与 'A' 的差别只在 Manage_add:797 要不要跳 attempt_re_add（只有 'S'
     // 跳），sysfs state=re-add 那条优先路只对 'A'/'F' 开（Manage.c:1589-1591）。
     if !spare_only {
-        if let Some(plan) = prepare_readd(array_file, &path, members, &base, flags)? {
-            match execute_readd(array_file, &plan, force)? {
+        if let Some(plan) =
+            prepare_readd(array_file, &path, members, &base, flags, update, array_name)?
+        {
+            match execute_readd(array_file, &plan, force, value)? {
                 // Manage.c:681-685：attempt_re_add 成功就 return 1，Manage_add:1052 的
-                // “added %s” 根本轮不到，打的是它自己的 “re-added %s”。
+                // “added %s” 根本轮不到，打的是它自己的 “re-added %s”（同样用 dv->devname）。
                 ReaddAttempt::Added => {
-                    return Ok(ManageChange::CountedMessage(format!(
-                        "re-added {}",
-                        path.display()
-                    )))
+                    return Ok(ManageChange::CountedMessage(format!("re-added {value}")))
                 }
                 ReaddAttempt::Failed(message) => {
                     return Err(RaidError::Command {
@@ -13763,6 +15060,7 @@ fn manage_readd(
     flags: MemberFlags,
     force: bool,
     silent: bool,
+    update: Option<&str>,
 ) -> Result<ManageChange> {
     ensure_redundant_array(info)?;
     validate_member_flags(info, flags)?;
@@ -13805,7 +15103,15 @@ fn manage_readd(
             array.display()
         ),
     };
-    let plan = match prepare_readd(array_file, &path, members, &base, flags) {
+    let plan = match prepare_readd(
+        array_file,
+        &path,
+        members,
+        &base,
+        flags,
+        update,
+        &array.display().to_string(),
+    ) {
         Ok(plan) => plan,
         // disposition 'M' 在 Manage_add 的每一道容量/尺寸门上都是 return 0（Manage.c:807
         // 819/880），候选把同位置的中文 Validation 也当成“跳过”。
@@ -13818,31 +15124,46 @@ fn manage_readd(
         }
         return Err(not_possible());
     };
-    match execute_readd(array_file, &plan, force)? {
+    // super1.c:1415 的 “Cannot remove active bbl from %s” 在 update_super 阶段就 pr_err，
+    // 早于 ADD_NEW_DISK。候选把它随 plan 带回，拼在后续任何输出（not_possible / add failed）
+    // 前面，两侧 pr_err 行序一致（VM g176 T5）。NO_BBL 撞 active bbl 时盘仍带 BAD_BLOCKS
+    // 位，内核 ADD_NEW_DISK 必拒 → 走 Skip；所以 note 只会出现在失败侧。
+    let note_prefix = plan
+        .note
+        .as_ref()
+        .map(|note| format!("mdadm: {note}\n"))
+        .unwrap_or_default();
+    match execute_readd(array_file, &plan, force, value)? {
         ReaddAttempt::Added => Ok(ManageChange::Counted),
         ReaddAttempt::Failed(_) if silent => Ok(ManageChange::None),
         ReaddAttempt::Failed(message) => Err(RaidError::Command {
             code: 1,
-            stderr: message,
+            stderr: format!("{note_prefix}{message}"),
         }),
         // attempt_re_add 退 0 回到 Manage_add 的 disposition 判定，'A' 到此只有这一句
         //（VM g94 A3/B10：已热移除的盘拿不回原槽位）；'M' 则是静默 return 0。
         ReaddAttempt::Skip if silent => Ok(ManageChange::None),
-        ReaddAttempt::Skip => Err(not_possible()),
+        ReaddAttempt::Skip => Err(RaidError::Command {
+            code: 1,
+            stderr: format!(
+                "{note_prefix}mdadm: --re-add for {value} to {} is not possible",
+                array.display()
+            ),
+        }),
     }
 }
 
 /// Manage.c:1297-1326 is_remove_safe()：avail[] 只数 “raid_disk>=0 且 MD_DISK_SYNC 且不
 /// 是目标” 的槽位，再交给 enough(level, raid_disks, layout, clean=1, avail)。注意它看的
 /// 是 SYNC 而不是 ACTIVE，重建中的盘（In_sync 未置）救不了这道门。
-fn remove_safe(info: &ArrayInfo, members: &[KernelMember], target: DeviceNumber) -> bool {
+fn remove_safe(info: &ArrayInfo, members: &[KernelMember], target: Option<DeviceNumber>) -> bool {
     let raid_disks = info.raid_disks.max(0) as usize;
     let mut slots = vec![false; raid_disks];
     for member in members {
         if member.disk.raid_disk < 0 || member.disk.state & DISK_SYNC == 0 {
             continue;
         }
-        if member_numbers(member) == target {
+        if Some(member_numbers(member)) == target {
             continue;
         }
         if (member.disk.raid_disk as usize) < raid_disks {
@@ -13858,6 +15179,43 @@ fn remove_safe(info: &ArrayInfo, members: &[KernelMember], target: DeviceNumber)
     )
 }
 
+/// Manage.c:1299 的 `devnm2devid(devname + 5)`：is_remove_safe 要排除的那台**不是**按选择子
+/// 解析出来的设备号，而是把命令行里那串原拼写**削掉前 5 个字符**再去
+/// `/sys/block/<尾巴>/dev` 查（util.c:940-960）。于是
+/// - `/dev/loop19` → 尾巴 "loop19" → 查得到 → 目标被排除，预检如实生效；
+/// - `7:19` 这种号码写法（add_faulty/add_detached/add_set 展开出来的也是它）→ 尾巴越界或为
+///   空 → C 里 `snprintf` 出来的是 `/sys/block//dev`，open 必败，util.c:961-971 的 `md`/`md_d`
+///   兜底也要求尾巴带那俩前缀，结果 devid=0 → 谁都排不掉（g156 E：阵列只剩一台 SYNC 时上游
+///   照样下发 SET_DISK_FAULTY）；
+/// - `/dev/sda1` 这种分区写法 → 尾巴 "sda1" 在 /sys/block 下没有目录（分区节点在
+///   /sys/block/sda/sda1）→ 同样 devid=0，这道预检形同虚设。
+/// 候选按同一规则：拿不到就返回 `None`（不排除任何成员）。`md_d<N>`/`md<N>` 的号码兜底要先
+/// 被削掉 “/dev/” 才碰得着，成员选择子里没有这种写法，候选不建模。
+///
+/// 纯函数部分 `devnm2devid_tail()`：只管 `devname + 5` 那个偏移与“尾巴必须能当 /sys/block
+/// 下的目录名”（带 ‘/’ 就拼不出存在的节点），查节点那一步留给 IO 层。
+fn devnm2devid_tail(selector: &str) -> Option<&str> {
+    selector
+        .get(5..)
+        .filter(|tail| !tail.is_empty() && !tail.contains('/'))
+}
+
+fn remove_safe_target(selector: &str) -> Option<DeviceNumber> {
+    let tail = devnm2devid_tail(selector)?;
+    let text = fs::read_to_string(format!("/sys/block/{tail}/dev")).ok()?;
+    selector_numbers(text.trim())
+}
+
+/// util.c:1076-1111 dev_open() 的非号码写法就是 `open(dev, O_RDONLY|O_DIRECT)`。
+/// Manage.c:1541 只拿它判“开不开得动”，fd 当场就 close，所以这里也只回成败。
+fn dev_open_readable(path: &Path) -> bool {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECT)
+        .open(path)
+        .is_ok()
+}
+
 fn manage_fail(
     array_file: &File,
     members: &mut Vec<KernelMember>,
@@ -13866,22 +15224,112 @@ fn manage_fail(
     selector: &str,
 ) -> Result<ManageChange> {
     ensure_redundant_array(info)?;
-    let member = find_member(members, selector)?;
+    // Manage.c:1543 那一支先打一行 pr_err 再继续，候选的消息是攒到最后统一输出的，
+    // 所以先把那一行存下来，拼在后面每一个出口前面。
+    let mut not_block = String::new();
+    // Manage.c:1538-1566：'f' 分支**不查成员表**，只要能把选择子变成一个 dev_t 就直接往下走
+    // —— 号码写法走 get_maj_min（util.c:1064-1078），其余走 dev_open/stat_is_blkdev。候选以前先过
+    // find_member，把“不是成员”算成中文参数错误（VM g157 B/D：上游是
+    // “set device faulty failed for <原拼写>:  No such device”，靠内核的 ENODEV）。
+    let numbers = match selector_numbers(selector) {
+        Some(numbers) => Some(numbers),
+        // Manage.c:1509-1537：既不带 ‘/’ 也不带 ‘:’ 的写法当成 kernel-internal name，先试
+        // dev-<名>/block/dev 拿号码，拿不到再开 dev-<名>/state；连 state 都没有就是
+        // “%s does not appear to be a component of %s” + abort。候选拿成员表里的 sysfs
+        // dev-* 目录名做等价判定（名字就是同一个 dev-<盘名>）。
+        None if !selector.contains('/') && !selector.contains(':') => {
+            let wanted = format!("dev-{selector}");
+            match members.iter().find(|member| {
+                member
+                    .sysfs
+                    .as_ref()
+                    .and_then(|dir| dir.file_name())
+                    .and_then(|name| name.to_str())
+                    == Some(wanted.as_str())
+            }) {
+                Some(member) => Some(member_numbers(member)),
+                None => {
+                    return Err(RaidError::Command {
+                        code: 1,
+                        stderr: format!(
+                            "mdadm: {selector} does not appear to be a component of {}",
+                            array.display()
+                        ),
+                    })
+                }
+            }
+        }
+        // util.c:1076-1111 dev_open() + util.c:690-724 fstat/stat_is_blkdev()（Manage.c:1541-1556）：
+        // 三条出口要分开 —— stat 都失败先打 “stat failed for %s: %s” 再 abort（VM g157 E）；
+        // 能 stat 到但不是块设备，打 “%s is not a block device.”（VM g157 H：开得动就只这一行、
+        // 后面还有 SET_DISK_FAULTY 的报错，开不动就仅此一行）；dev_open 失败而 stat 得到块设备
+        // 那一支 “Cannot open %s: %s” 须要一个“存在但 O_DIRECT 开不动”的块设备，root 下基本
+        // 只在设备被独占持有时可达，候选不建模。
+        None => {
+            let path = selector_path(selector);
+            match fs::metadata(&path) {
+                Err(error) => {
+                    return Err(RaidError::Command {
+                        code: 1,
+                        stderr: format!(
+                            "mdadm: stat failed for {selector}: {}",
+                            crate::md_ioctl::strerror(&error)
+                        ),
+                    });
+                }
+                Ok(metadata) if !metadata.file_type().is_block_device() => {
+                    let note = format!("mdadm: {selector} is not a block device.");
+                    if !dev_open_readable(&path) {
+                        return Err(RaidError::Command {
+                            code: 1,
+                            stderr: note,
+                        });
+                    }
+                    // Manage.c:1543 不看 fstat_is_blkdev() 的返回值，`dev_t rdev` 又是在
+                    // Manage.c:1416 就初始化为 0 的，于是这一支带着 rdev=0 继续下发
+                    // SET_DISK_FAULTY（内核 md.c:7739 找不到那台 rdev，回 ENODEV）。
+                    not_block = format!("{note}\n");
+                    Some(DeviceNumber { major: 0, minor: 0 })
+                }
+                Ok(metadata) => DeviceNumber::from_rdev(metadata.rdev()).ok(),
+            }
+        }
+    };
+    let Some(numbers) = numbers else {
+        return Err(RaidError::Command {
+            code: 1,
+            stderr: String::new(),
+        });
+    };
     // Manage.c:1657-1663 的 'f' 分支在任何 SET_DISK_FAULTY 之前无条件先过 is_remove_safe
     //（不管目标是不是已经 faulty），不够就是一句 “Cannot remove %s from %s, array will be
-    // failed.” + abort rc1，阵列一个 Events 都不抬（VM g94 A5）。
-    if !remove_safe(info, members, member_numbers(&member)) {
+    // failed.” + abort rc1，阵列一个 Events 都不抬（VM g94 A5）。被排除的那台走
+    // remove_safe_target()，号码/分区写法排不掉目标（VM g156 E/g157 C）。
+    if !remove_safe(info, members, remove_safe_target(selector)) {
         return Err(RaidError::Command {
             code: 1,
             stderr: format!(
-                "mdadm: Cannot remove {selector} from {}, array will be failed.",
+                "{not_block}mdadm: Cannot remove {selector} from {}, array will be failed.",
                 array.display()
             ),
         });
     }
     // 上游同样不重复判“已经 faulty”：Manage.c:1667-1680 写一次 sysfs（或
     // SET_DISK_FAULTY）就 count++ 并打 “set %s faulty in %s”，所以这里也照旧执行。
-    set_disk_faulty(array_file, member_numbers(&member))?;
+    // 但失败那一支（Manage.c:1667-1677）要单独建模：内核 md.c:7739-7758 的
+    // set_disk_faulty() 先 md_error() 把最后一台 SYNC 盘打下去、阵列 broken，然后才因
+    // MD_BROKEN 回 EBUSY —— 上游于是既改了状态又报错，那句 pr_err 的冒号后面是**两个**
+    // 空格，且 `busy=1` 让 Manage.c:1729 退 2（其余 abort 都是 1）。VM g156 E 实测。
+    if let Err(error) = crate::md_ioctl::set_disk_faulty_error(array_file, numbers) {
+        let busy = error.raw_os_error() == Some(libc::EBUSY);
+        return Err(RaidError::Command {
+            code: if busy { 2 } else { 1 },
+            stderr: format!(
+                "{not_block}mdadm: set device faulty failed for {selector}:  {}",
+                crate::md_ioctl::strerror(&error)
+            ),
+        });
+    }
     Ok(ManageChange::Counted)
 }
 
@@ -14235,8 +15683,13 @@ fn manage_units(
                 ),
             });
         }
+        // sysfs.c:77-90 sysfs_open(devnm, "dev-<名>", attr) 拼的是
+        // /sys/block/<devnm>/md/dev-<名>/<attr>，中间那层 md/ 不能漏（VM g158 实测目录名
+        // 形如 dev-loop19p1）。先试 block/dev 拿号码，拿不到再退 state，两者都没有才是
+        // “does not appear to be a component of”。
         let dir = Path::new("/sys/block")
             .join(name)
+            .join("md")
             .join(format!("dev-{selector}"));
         let known = fs::read(&dir.join("block/dev"))
             .ok()
@@ -14266,6 +15719,7 @@ fn apply_manage_operation(
     unit: &ManageUnit,
     force: bool,
     verbose: i32,
+    update: Option<&str>,
 ) -> Result<ManageChange> {
     let mut flags = MemberFlags::from_flags(&operation.flags);
     if operation.action.as_deref() == Some("--readwrite") && flags.is_empty() {
@@ -14274,10 +15728,30 @@ fn apply_manage_operation(
     let selector = unit.selector.as_str();
     let silent = unit.silent;
     match operation.action.as_deref() {
-        Some("--add") => manage_add(array_file, members, info, selector, flags, force, false),
-        Some("--add-spare") => manage_add(array_file, members, info, selector, flags, force, true),
+        Some("--add") => manage_add(
+            array_file,
+            members,
+            info,
+            selector,
+            flags,
+            force,
+            false,
+            update,
+            &array.display().to_string(),
+        ),
+        Some("--add-spare") => manage_add(
+            array_file,
+            members,
+            info,
+            selector,
+            flags,
+            force,
+            true,
+            update,
+            &array.display().to_string(),
+        ),
         Some("--re-add") => manage_readd(
-            array_file, members, info, array, name, selector, flags, force, silent,
+            array_file, members, info, array, name, selector, flags, force, silent, update,
         ),
         Some("--fail") => manage_fail(array_file, members, info, array, selector),
         Some("--remove") => {
@@ -14457,6 +15931,7 @@ fn manage(command: &MdCommand) -> Result<CommandOutput> {
                     unit,
                     command.is_flag("--force"),
                     verbosity(command),
+                    command.option("--update"),
                 )
             };
             match change {
@@ -16598,6 +18073,530 @@ fn incremental_find_reject(
     stderr
 }
 
+/// super0.c:1103-1126 match_metadata_desc0()：先吃掉成对的前导 ‘0’（“00.90” → “0.90”，
+/// 一次只进一个），再只认 “0”/“0.90”/空串（`default` 要 DEFAULT_OLD_METADATA 才走这一支，
+/// 上游默认没定义）；三者命中的 st->minor_version 恒 90。“0.91” 是 91（reshape 进行中），
+/// “0.swap”/“0.9” 是 9（字节序翻转标志），都只为 dup_super 支持而存在。
+fn match_metadata_desc0(version: &str) -> Option<i32> {
+    let mut arg = version;
+    while arg.starts_with("00") {
+        arg = &arg[1..];
+    }
+    if matches!(arg, "0" | "0.90" | "") {
+        return Some(90);
+    }
+    if arg == "0.91" {
+        return Some(91);
+    }
+    (arg == "0.swap" || arg == "0.9").then_some(9)
+}
+
+/// super1.c:2385-2421 match_metadata_desc1()：吃掉**全部**前导 ‘0’（“--detail 生成的
+/// 01.2 也能用”），再逐个 strcmp；“default” 在 “1.2” 那一支先命中，轮不到后面的 -1。
+fn match_metadata_desc1(version: &str) -> Option<i32> {
+    match version.trim_start_matches('0') {
+        "1.0" | "1.00" => Some(0),
+        "1.1" | "1.01" => Some(1),
+        "1.2" | "1.02" | "default" => Some(2),
+        "1" => Some(-1),
+        _ => None,
+    }
+}
+
+/// array_try_spare() 拿 st2 去查 action/domain 时用的元数据名（`st2->ss->name`）。
+/// super0/super1 两个 supertype 的名字就是 config 里的那两个写法；imsm/ddf/mbr/gpt
+/// 四支候选都不可达。
+fn forced_layout_name(layout: &ForcedLayout) -> &'static str {
+    match layout {
+        ForcedLayout::Super0(_) => crate::superblock::SUPERLIST[0],
+        ForcedLayout::Super1(_) => crate::superblock::SUPERLIST[1],
+    }
+}
+
+/// Incremental.c:879 与 902-906 的 `match_metadata_desc`：给了 `-e`（`st` 非空）就只用
+/// st 自己的 supertype 去认 map 行的 metadata；没给就按 superlist 序（super0 → super1）
+/// 逐个试 sysfs 的 text_version。ddf/imsm 那两支候选没有外部元数据，只能当成认不出来。
+/// 交回的 `ForcedLayout` 携带的是 **被认出来那个 desc 的 minor_version**（st2），而不是
+/// 调用方传进来的那一份 —— 门要用的是 `st->minor_version != st2->minor_version`。
+fn spare_metadata(layout: Option<&ForcedLayout>, text: &str) -> Option<ForcedLayout> {
+    match layout {
+        Some(ForcedLayout::Super0(_)) => match_metadata_desc0(text).map(ForcedLayout::Super0),
+        Some(ForcedLayout::Super1(_)) => match_metadata_desc1(text).map(ForcedLayout::Super1),
+        None => match_metadata_desc0(text)
+            .map(ForcedLayout::Super0)
+            .or_else(|| match_metadata_desc1(text).map(ForcedLayout::Super1)),
+    }
+}
+
+/// mdadm.h:1831 is_subarray()：首字符是 ‘/’ 或 ‘-’ 且后面还有一个 ‘/’ 才算容器子阵列。
+/// 候选没有外部元数据，map 行里不会出现这种写法；保留这一道门是为了有人手写 map 时
+/// 不至于把子阵列当成可加 spare 的阵列。
+fn metadata_is_subarray(version: &str) -> bool {
+    (version.starts_with('/') || version.starts_with('-')) && version.contains('/')
+}
+
+/// Incremental.c:1200-1227 is_bare()：头 4KiB 与盘尾 4KiB 各自必须“整段同字节”，且那个
+/// 字节 ∈ {0x00, 0x5a, 0xff}。候选用 aligned_read 而不是裸 read_at：上游的 dfd 是
+/// dev_open()（util.c:1086 无条件补 O_DIRECT）开的，栈上的 `[u8; 4096]` 首地址不对齐会
+/// 直接 EINVAL，整台盘就被误判成“不 bare”（g154 候选侧第一次跑就是这么撞的）。
+/// 上游那两次 lseek 之后 dfd 只会被 close()，留下的偏移没人再读。
+fn is_bare(file: &File) -> bool {
+    let blank = |block: &[u8]| {
+        block.len() == 4096
+            && matches!(block[0], 0x00 | 0x5a | 0xff)
+            && block[1..].iter().all(|byte| *byte == block[0])
+    };
+    if !blank(&aligned_read(file, 0, 4096).unwrap_or_default()) {
+        return false;
+    }
+    // util.c:1370 get_dev_size() 失败时 size 仍是 0，上游那句 lseek(size-4096) 会算出
+    // 一个巨大的无符号偏移而失败 → return 0。
+    let size = dev_size_bytes(file, "").unwrap_or(0);
+    if size < 4096 {
+        return false;
+    }
+    blank(&aligned_read(file, size - 4096, 4096).unwrap_or_default())
+}
+
+/// Incremental.c:896-898 那次 `sysfs_read(-1, mp->devnm,
+/// GET_DEVS|GET_OFFSET|GET_SIZE|GET_STATE|GET_COMPONENT|GET_VERSION)` 里 array_try_spare
+/// 真会读的几项（sysfs.c:100-124 的 sysfs_init 门、147-191 的三个属性、271-396 的成员
+/// 循环）。任一必需项读不到上游就 sysfs_free 后给 NULL → 整条 map 条目 continue。
+struct SpareArray {
+    /// sra->sys_name = mp->devnm；成功/失败的收尾文案用的是它而不是 mp->path。
+    devnm: String,
+    /// sra->text_version：“none” 被 sysfs.c:151-155 换成空串，“external:” 前缀被剥掉。
+    text_version: String,
+    /// sra->component_size：sysfs 给的是 KiB，sysfs.c:184-191 乘 2 换成扇区。
+    component_size: u64,
+    /// sra->devs：domain_from_array() 要逐盘 devid_policy()，validate_geometry1 又要
+    /// 第一个成员的 data_offset。两个都只在“这个成员真的进了链表”之后才算。
+    members: Vec<(u32, u32)>,
+    /// `sra->devs ? sra->devs->data_offset : INVALID_SECTORS`。
+    first_data_offset: u64,
+}
+
+/// Incremental.c:896-898 那次 sysfs_read 的等价物。sysfs.c 里“这个属性读不到就
+/// goto abort” 的那几个是硬门，整次给 NULL → 调用方 continue 下一条 map 行：
+/// metadata_version（:147-156）、raid_disks（:178-183，GET_DISKS|GET_STATE 共用）、
+/// component_size（:184-191）、每个已入选成员的 offset/size/state（:352-390）、
+/// 以及 opendir(md) 本身（:276-278）。只有“slot 读不到且 block 链接也断”、“block/dev
+/// 读不到”、“block/device/state 是 offline” 这三种是跳过那一个成员（:300-340）。
+fn spare_array_info(devnm: &str) -> Option<SpareArray> {
+    // sysfs_init()（sysfs.c:100-124）：/sys/block/<devnm>/md 必须是目录。
+    fs::metadata(md_sysfs(devnm)).ok()?.is_dir().then_some(())?;
+    let metadata = read_sysfs(devnm, "metadata_version")?;
+    let text_version = if metadata == "none" {
+        String::new()
+    } else {
+        metadata
+            .strip_prefix("external:")
+            .unwrap_or(&metadata)
+            .to_string()
+    };
+    // sra->array.raid_disks 只喂给 validate_geometry 的 `raiddisks > MD_SB_DISKS`，而那
+    // 道门只看 verbose（这里是 0）且交回和下面 `level == 0 && layout != UnSet` 同一份 0，
+    // 所以候选不建模它的值，只保留“读不到就 abort” 这一道硬门。
+    read_sysfs(devnm, "raid_disks")?;
+    let component_size = read_sysfs(devnm, "component_size")?
+        .parse::<u64>()
+        .ok()?
+        .saturating_mul(2);
+    let dir = md_sysfs(devnm);
+    let mut members = Vec::new();
+    let mut first_data_offset = u64::MAX;
+    for entry in fs::read_dir(&dir).ok()? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("dev-") {
+            continue;
+        }
+        let path = dir.join(&name);
+        // slot 读不到：上游再试一次 readlink(block)。“盘已经走了”才跳下一个成员，
+        // block 链接还在则是“出了坏事情” → abort 整次。
+        if inc_member_attr(&path, "slot").is_none() && fs::read_link(path.join("block")).is_ok() {
+            return None;
+        }
+        // block/dev 读不到算热移除留下的陈旧引用（GET_DEVS_ALL 没给）。
+        let Some(dev) = inc_member_attr(&path, "block/dev") else {
+            continue;
+        };
+        let Some((head, tail)) = dev.split_once(':') else {
+            continue;
+        };
+        // 能读到的 block/device/state 是 offline 时这个成员不计。
+        if inc_member_attr(&path, "block/device/state")
+            .is_some_and(|state| state.starts_with("offline"))
+        {
+            continue;
+        }
+        // 下面三项都是 abort：读不到就整台阵列算看不到。
+        let offset = inc_member_attr(&path, "offset")?.parse::<u64>().ok()?;
+        inc_member_attr(&path, "size")?;
+        inc_member_attr(&path, "state")?;
+        members.push((
+            head.parse::<u32>().unwrap_or_default(),
+            tail.parse::<u32>().unwrap_or_default(),
+        ));
+        if members.len() == 1 {
+            first_data_offset = offset;
+        }
+    }
+    Some(SpareArray {
+        devnm: devnm.to_string(),
+        text_version,
+        component_size,
+        members,
+        first_data_offset,
+    })
+}
+
+/// Incremental.c:947-954 那次
+/// `st2->ss->validate_geometry(st2, sra->array.level, sra->array.layout, raid_disks,
+/// &sra->array.chunk_size, sra->component_size, sra->devs ? ... : INVALID_SECTORS,
+/// devname, &freesize, sra->consistency_policy, 0)` 的等价物。四个入口参数都不是 Create
+/// 路径上的真值：GET_LEVEL/GET_LAYOUT/GET_CHUNK/GET_CONSISTENCY_POLICY 都不在那次
+/// sysfs_read 的 options 里（Incremental.c:896-898），calloc 出来就是 0；`layout != UnSet`
+/// 与 `consistency_policy != PPL` 因此恒成立。交回 `(freesize, stderr)`；`None` 表示
+/// validate_geometry 返 0，caller 的“太小”门就短路不成立，这台阵列反而算合格。
+/// `layout` 借用可变是为了复现 `st->minor_version < 0 → = 2` 那句副作用：`st2 == st`，
+/// 所以 `-e 1` 时第一台过到这里的大小门会把后面每一台的元数据门都钉在 1.2 上。
+fn spare_free_sectors(
+    layout: &mut ForcedLayout,
+    devname: &str,
+    data_offset: u64,
+) -> (Option<u64>, String) {
+    match layout {
+        // super0.c:1282-1345：`level == 0 && layout != UnSet` 一定命中（layout 是 calloc
+        // 的 0，UnSet 是 0xfffe），verbose 又传 0 → 静默 return 0，连盘都不开。前面的
+        // raiddisks > 27、size 上限两道门同样只看 verbose。于是 0.90 阵列永远过得了
+        // array_try_spare 的尺寸门。
+        ForcedLayout::Super0(_) => (None, String::new()),
+        ForcedLayout::Super1(minor) => {
+            // super1.c:2840-2941：完全忽略传进来的 size，自己 open(subdev, O_RDONLY|O_EXCL)
+            // 再 get_dev_size。
+            if *minor < 0 {
+                *minor = 2;
+            }
+            let minor = *minor;
+            let Ok(probe) = exclusive_read_open(Path::new(devname)) else {
+                // 那句 “super1.x cannot open %s” 只看 verbose，这里是 0。
+                return (None, String::new());
+            };
+            let bytes = match dev_size_bytes(&probe, devname) {
+                Ok(bytes) => bytes,
+                // get_dev_size 自己的 pr_err 不看 verbose（util.c:1387-1389）。
+                Err(note) => return (None, note),
+            };
+            let mut devsize = bytes >> 9;
+            let bmspace = choose_bm_space(devsize);
+            let offset = if data_offset != u64::MAX {
+                data_offset
+            } else if minor == 0 {
+                0
+            } else {
+                // *chunk 是 0 → headroom 只跟着 devsize 缩。
+                default_data_offset(devsize, 0)
+            };
+            let free = match minor {
+                0 => {
+                    devsize &= !(4 * 2 - 1);
+                    // 元数据 + bblog + 位图/PPL。
+                    let overhead = 8 * 2 + 8 + bmspace;
+                    if devsize < overhead {
+                        return (
+                            None,
+                            format!(
+                                "device {devname} is too small ({}K) for required metadata!\n",
+                                devsize >> 1
+                            ),
+                        );
+                    }
+                    devsize - overhead
+                }
+                _ => {
+                    if devsize < offset {
+                        return (
+                            None,
+                            format!(
+                                "device {devname} is too small ({}K) for required metadata!\n",
+                                devsize >> 1
+                            ),
+                        );
+                    }
+                    devsize - offset
+                }
+            };
+            (Some(free), String::new())
+        }
+    }
+}
+
+/// Incremental.c:836-1044 array_try_spare()：给一块没有可用 md 超级块的盘找一台阵列当
+/// spare 挂上去。候选只建模原生元数据可达的那几支：
+/// - native 的 `sra->array.failed_disks` 恒 0（:897 先置 -1，:926 由
+///   container_members_max_degradation 算，而后者只认 “/容器/成员” 写法的 external 子
+///   阵列，util.c:1660-1676）→ `chosen` 取第一条全部过关的条目，“target 命中” 那一支
+///   与 `!bare` 一起永不成立（g149 P3、g151 Q1/Q3）；
+/// - `partition_try_spare()`（Incremental.c:1046-1160）是上游死代码：:1113 的
+///   `asprintf(...) != 1` 对任何非空名字都成立 → 每个候选盘都 goto next → 恒 return 1
+///   且一条不打，所以候选不再单独建模。
+/// 交回 (rv, stderr)；`disk` 是这块盘的 dfd，成功加盘时上游会 close 它并把 *dfdp 置 -1。
+#[allow(clippy::too_many_arguments)]
+fn array_try_spare(
+    devname: &str,
+    disk: &mut Option<File>,
+    dev: (u32, u32),
+    action: &[PolicyAction],
+    domains: &[PolicyDomain],
+    target: Option<&MapEntry>,
+    bare: bool,
+    st: Option<ForcedLayout>,
+    verbose: i32,
+) -> (i32, String) {
+    let mut stderr = String::new();
+    let Some(dfd) = disk.as_ref() else {
+        return (1, stderr);
+    };
+    // Incremental.c:855-857：不是块设备就静默 return 1。
+    let Ok(metadata) = dfd.metadata() else {
+        return (1, stderr);
+    };
+    if !metadata.file_type().is_block_device() {
+        return (1, stderr);
+    }
+    // map_lock(&map)：拿不到锁那句 pr_err 不看 verbose（Incremental.c:866-869）。
+    let mut held = map_lock_hold();
+    if held.is_none() {
+        return (
+            1,
+            "mdadm: failed to get exclusive lock on mapfile\n".to_string(),
+        );
+    }
+    let map = map_entries();
+    // Incremental.c:927 的 get_dev_size(dfd, NULL, &devsize) 只喂给 “devsize < sc.min_size”，
+    // 而 native 没有 get_spare_criteria → sc.min_size 恒 0，那一项永不成立。
+    // 上游的 validate_geometry1 会就地改 `st->minor_version`（-1 → 2）与 `st->data_offset`，
+    // 而 `st2 = st` —— 所以 `-e 1` 时第一台走到尺寸门的 1.x 阵列会把后面每一台的元数据门
+    // 都钉在 1.2 上。data_offset 那一份只在“阵列一个成员都没有”时才轮得着，候选不建模。
+    let mut pinned = st;
+    let mut chosen: Option<SpareArray> = None;
+    for mp in &map {
+        if metadata_is_subarray(&mp.metadata) {
+            continue;
+        }
+        // st 已定时按 map 行做 match_metadata_desc（Incremental.c:877-893）；候选只认
+        // 原生元数据，external 那一整支按“认不出来”跳过（docs/feature-audit.md §5）。
+        if let Some(layout) = pinned {
+            let wrong = match spare_metadata(Some(&layout), &mp.metadata) {
+                None => true,
+                Some(other) => layout.minor() >= 0 && layout.minor() != other.minor(),
+            };
+            if wrong {
+                if verbose > 1 {
+                    let _ = write!(
+                        stderr,
+                        "mdadm: not adding {devname} to {} as metadata type doesn't match\n",
+                        mp.path.clone().unwrap_or_default()
+                    );
+                }
+                continue;
+            }
+        }
+        let Some(sra) = spare_array_info(&mp.devnm) else {
+            continue;
+        };
+        // st 未定时改从 sysfs 的 text_version 反推一份新的 st2（Incremental.c:901-921），
+        // 并逐台阵列重问 action 门；st 已定时 st2 就是 st 本身，不是刚比过的那份。
+        let mut meta = match pinned {
+            Some(layout) => layout,
+            None => match spare_metadata(None, &sra.text_version) {
+                Some(found) => {
+                    if !policy_action_allows(action, Some(forced_layout_name(&found)), ACT_SPARE) {
+                        continue;
+                    }
+                    if !bare
+                        && !policy_action_allows(
+                            action,
+                            Some(forced_layout_name(&found)),
+                            ACT_SPARE_SAME_SLOT,
+                        )
+                    {
+                        continue;
+                    }
+                    found
+                }
+                None => {
+                    if verbose > 1 {
+                        let _ = write!(
+                            stderr,
+                            "mdadm: not adding {devname} to {} as metadata not recognised.\n",
+                            mp.path.clone().unwrap_or_default()
+                        );
+                    }
+                    continue;
+                }
+            },
+        };
+        let name = forced_layout_name(&meta);
+        // 尺寸门：native 的 sc.min_size 恒 0（super0/super1 没有 load_container，
+        // Incremental.c:929-945 那一整块对候选只是 “open_dev 失败就跳过”）。
+        if sra.component_size == 0 {
+            if open_dev_readonly(&mp.devnm).is_none() {
+                continue;
+            }
+        } else {
+            let (free, note) = spare_free_sectors(&mut meta, devname, sra.first_data_offset);
+            if pinned.is_some() {
+                pinned = Some(meta);
+            }
+            // super1.c 的 dev_too_small_err 是裸 fprintf（无条件、不带 “mdadm: ”），而
+            // “too small” 那句 pr_err 要看 verbose > 1。
+            stderr.push_str(&note);
+            if free.is_some_and(|free| free < sra.component_size) {
+                if verbose > 1 {
+                    let _ = write!(
+                        stderr,
+                        "mdadm: not adding {devname} to {} as it is too small\n",
+                        mp.path.clone().unwrap_or_default()
+                    );
+                }
+                continue;
+            }
+        }
+        // target 门（Incremental.c:964-986）：“命中 target” 要多一道 failed_disks > 0，
+        // 而 native 恒 0 → 永不成立，于是 !bare 的盘在这里就被剔除，连域门都轮不到
+        // （g149 P3）。bare 的盘则“首选 target”那一支走不到，继续往下比域。
+        if target.is_some()
+            && !bare
+            && policy_action_allows(action, Some(name), ACT_SPARE_SAME_SLOT)
+        {
+            continue;
+        }
+        let mut notes = String::new();
+        let array_domains = domain_from_array(sra.members.iter().copied(), Some(name), &mut notes);
+        stderr.push_str(&notes);
+        if domain_test(&array_domains, domains, Some(name)) != 1 {
+            if verbose > 1 {
+                let _ = write!(
+                    stderr,
+                    "mdadm: not adding {devname} to {} as it is not in a compatible domain\n",
+                    mp.path.clone().unwrap_or_default()
+                );
+            }
+            continue;
+        }
+        // chosen->array.failed_disks < sra->array.failed_disks 对 native 恒假（两边都是
+        // 0），所以取第一条全部过关的 map 条目（g151 Q3）。
+        if chosen.is_none() {
+            chosen = Some(sra);
+        }
+    }
+    let mut rv = 1;
+    if let Some(chosen) = &chosen {
+        if let Some(file) = open_dev_readonly(&chosen.devnm) {
+            // Incremental.c:1014-1017：先 close(dfd)、*dfdp = -1，再 Manage_subdevs。
+            drop(disk.take());
+            rv = spare_manage_add(&file, &chosen.devnm, dev);
+        }
+    }
+    if verbose > 0 {
+        // chosen 在 upstream 那里是 `chosen->sys_name`，也就是 map 行的 devnm；mdfd 打开
+        // 失败时 chosen 仍存在，所以两句文案都会打。map_unlock 在那之后（:1042）。
+        if let Some(chosen) = &chosen {
+            let head = if rv == 0 { "added" } else { "failed to add" };
+            let _ = write!(
+                stderr,
+                "mdadm: {head} {devname} as spare for {}\n",
+                chosen.devnm
+            );
+        }
+    }
+    map_unlock(&mut held);
+    (rv, stderr)
+}
+
+/// Incremental.c:1009-1019 那次 `Manage_subdevs(chosen->sys_name, mdfd, &devlist, -1, 0,
+/// UOPT_UNDEFINED, 0)`：devlist 只有一台，`devname = "%d:%d"`、`used = 0`、
+/// `disposition = 'a'`，verbose = -1 把它自己的文案全部压掉，只留下返回码。候选同样
+/// 丢弃 manage_add 的文本（-1 的 verbose 在上游就是“什么都不打”，失败也不例外）。
+fn spare_manage_add(file: &File, devnm: &str, dev: (u32, u32)) -> i32 {
+    let Ok(info) = get_array_info(file) else {
+        return 1;
+    };
+    let mut members = kernel_members(file, devnm);
+    let value = format!("{}:{}", dev.0, dev.1);
+    match manage_add(
+        file,
+        &mut members,
+        &info,
+        &value,
+        MemberFlags::default(),
+        false,
+        false,
+        None,
+        &format!("/dev/{devnm}"),
+    ) {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// Incremental.c:1234-1303 try_spare()：没有 mdadm.conf 的 `domain=` 条目就根本不当
+/// spare 考虑（`pol_find(pol, pol_domain) == NULL → return 1`，一句都不打，g149 P1）；
+/// 然后要 action 允许 spare；盘不 bare 时还要有 failed-slots 饼干 + spare-same-slot。
+/// `partition_try_spare()` 那一路是上游死代码（见 array_try_spare 注释），候选不建模，
+/// 但 `arrays_ok` 那一道“免得白扫一遍 map”的预筛仍然要接 —— 它决定了要不要去拿
+/// map.lock（拿不到会多出一句 pr_err）。
+fn try_spare(
+    devname: &str,
+    disk: &mut Option<File>,
+    dev: (u32, u32),
+    action: &[PolicyAction],
+    domains: &[PolicyDomain],
+    target: Option<&MapEntry>,
+    st: Option<ForcedLayout>,
+    verbose: i32,
+) -> (i32, String) {
+    let name = st.map(|layout| forced_layout_name(&layout));
+    if domains.is_empty() {
+        return (1, String::new());
+    }
+    if !policy_action_allows(action, name, ACT_SPARE) {
+        return (1, String::new());
+    }
+    let bare = disk.as_ref().is_some_and(|file| is_bare(file));
+    if !bare && (target.is_none() || !policy_action_allows(action, name, ACT_SPARE_SAME_SLOT)) {
+        let mut stderr = String::new();
+        if verbose > 1 {
+            let _ = write!(
+                stderr,
+                "mdadm: {devname} is not bare, so not considering as a spare\n"
+            );
+        }
+        return (1, stderr);
+    }
+    if st.is_some() {
+        // super0/super1 都有 add_to_super → 只会走 array 那一支。
+        return array_try_spare(
+            devname, disk, dev, action, domains, target, bare, st, verbose,
+        );
+    }
+    // 既没给 -e 也没认出超级块：superlist 里 `add_to_super != NULL` 的那四份（super0、
+    // super1、super_ddf、super_imsm）只要有一份允许 spare 才去扫 map；mbr/gpt 那一支
+    // 接的是 partition_try_spare（恒 1，候选不建模）。
+    let arrays_ok = POLICY_METADATA_NAMES
+        .iter()
+        .take(4)
+        .any(|meta| policy_action_allows(action, Some(meta), ACT_SPARE));
+    if !arrays_ok {
+        return (1, String::new());
+    }
+    array_try_spare(
+        devname, disk, dev, action, domains, target, bare, st, verbose,
+    )
+}
+
 /// Incremental.c:76-644 `Incremental()` 的主链：认盘 → 认超级块 → 对 mdadm.conf →
 /// 定 trustworthy/autof/name → 锁 map 并按 uuid 查现有阵列 → 5a 建阵加盘或 5b 校验后
 /// 加盘 → count_active/enough 决定要不要拉起 → 收尾文案与退出码。
@@ -16605,12 +18604,16 @@ fn incremental_find_reject(
 /// 上游在这一条链上还挂着几块候选没实现的东西，都只在特定配置下才可达，一并记进
 /// docs/feature-audit.md：
 /// - external metadata（imsm/ddf）的 container 分支与 `Incremental_container()`；
-/// - `disk_policy()` 的 `pol_act` 消费端（`policy_check_path()`、5b 的 re-add 门、
-///   启动成功后的 re-add 循环 Incremental.c:596-603）：`policy_action_allows()` 恒假
-///   （mdadm.h:1437 的 `act_default = 0 < act_re_add = 1`），所以这三处恒走“不允许”
-///   那一支；`pol_auto` 那一份已经接上（下面 Incremental.c:171/225 两处）。
-/// - `try_spare()`/`array_try_spare()`：不消费 action= 时恒 `return 1`，与这里要保持的
-///   `rv == 1` 同值，因此不复刻。
+/// - `disk_policy()` 的四份消费端全部接上：`pol_auto`（Incremental.c:226）、`pol_act`
+///   （下面那三处）、`pol_domain` 走 `try_spare()`/`array_try_spare()`
+///   （Incremental.c:1234-1303/836-1044），`path` 饼干走 `policy_check_path()`（172）
+///   与 `policy_save_path()`（Incremental.c:1704），取证见 g149/g151/g152。两个候选不建模的边角：
+///   `partition_try_spare()` 是上游死代码（1113 的 `asprintf(...) != 1` 对任何非空名字
+///   都成立 → 恒 return 1 且一条不打）；`Assemble.c:588` 那一支浮动 spare 的域门要
+///   `--scan` 加上一台“没有指定目标阵列”的阵列才能走通，g152 Q3 的证据不干净，记
+///   为独立缺口。
+/// `pol_act` 的三处消费端（Incremental.c:376-386 的 re-add 门、434-449 的 force-spare
+/// 重试、596-603 的启动后 re-add 循环）已经接上，走下面的 device_action_policy()。
 ///
 /// 文案一律用 “mdadm: ”：`mdadm.c:41` 的 `const char Name[] = "mdadm"` 是编译期常量，
 /// 与 argv[0] 无关；`cont_err`（mdadm.h:1898）是 7 个空格的前缀。
@@ -16698,11 +18701,28 @@ fn incremental_assemble(command: &MdCommand, dfd: File) -> Result<CommandOutput>
         // ---------- Incremental.c:171 disk_policy(&dinfo) ----------
         // 设备策略在认超级块之前就算好了：`metadata=… unrecognised - ignoring rule` 那句
         // pr_err（pol_new，policy.c:59-67）因此早于 “no recognisable superblock on”。
-        // 上游还把这份 policy 交给 policy_check_path()/try_spare()/disk_action_allows()，
-        // 候选只消费它的 pol_auto 部分（下面 226 的那道门）。
+        // 上游把这一份 policy 交给四个消费端：pol_auto（下面 Incremental.c:226 的那道门）、
+        // pol_act（5b 的两处门与启动后的 re-add 循环）、pol_domain（try_spare/
+        // array_try_spare），以及 policy_check_path() 取的 path 饼干。
         let mut policy_notes = String::new();
-        let policy_auto = device_policy_auto(rdev, &mut policy_notes);
+        let policy = device_policy_all(rdev, &mut policy_notes);
+        let policy_auto = policy.auto;
+        let action_policy = policy.actions;
+        let domain_policy = policy.domains;
         stderr.push_str(&policy_notes);
+        // Incremental.c:172 `have_target = policy_check_path(&dinfo, &target_array)`。
+        // 上游那个 `struct map_ent target_array` 是**未初始化**的栈变量，cookie 里没转
+        // 成功的字段保持随机；候选只能给零值，而两个调用点（Incremental.c:179/191）只把
+        // target 当成“有没有”用（array_try_spare 的比对要 failed_disks > 0，native 恒 0），
+        // 所以那点垃圾是不可观察的。
+        let mut target_array = MapEntry {
+            devnm: String::new(),
+            metadata: String::new(),
+            uuid: [0; 4],
+            path: None,
+        };
+        let have_target = policy_check_path(rdev, &mut target_array);
+        let target = have_target.then_some(&target_array);
 
         // ---------- Incremental.c:172-197 步骤 2：认超级块 ----------
         // `st != NULL`（给了 -e）就整个跳过 guess_super_type()。候选没有 external
@@ -16723,8 +18743,21 @@ fn incremental_assemble(command: &MdCommand, dfd: File) -> Result<CommandOutput>
                     if verbose >= 0 {
                         let _ = write!(stderr, "mdadm: no recognisable superblock on {devname}.\n");
                     }
-                    // try_spare() 无 POLICY 行恒 return 1，与这里的 rv 同值。
-                    break 'flow 1;
+                    // Incremental.c:176-181：st == NULL 时 try_spare 拿的也是 NULL，于是
+                    // 它要替 superlist 里那四份有 add_to_super 的元数据逐一问 action 门。
+                    let mut disk = Some(dfd);
+                    let (rv, notes) = try_spare(
+                        &devname,
+                        &mut disk,
+                        rdev,
+                        &action_policy,
+                        &domain_policy,
+                        target,
+                        None,
+                        verbose,
+                    );
+                    stderr.push_str(&notes);
+                    break 'flow rv;
                 }
             },
         };
@@ -16735,7 +18768,21 @@ fn incremental_assemble(command: &MdCommand, dfd: File) -> Result<CommandOutput>
             if verbose >= 0 {
                 let _ = write!(stderr, "mdadm: no RAID superblock on {devname}.\n");
             }
-            break 'flow 1;
+            // Incremental.c:185-193：这一次带的是那份没读成功的 st（`-e` 给的就是它，
+            // 猜出来的则是 load 到一半的那个 minor）。
+            let mut disk = Some(dfd);
+            let (rv, notes) = try_spare(
+                &devname,
+                &mut disk,
+                rdev,
+                &action_policy,
+                &domain_policy,
+                target,
+                Some(layout),
+                verbose,
+            );
+            stderr.push_str(&notes);
+            break 'flow rv;
         };
         // Incremental.c:197：close(dfd)，后面步骤 4 再以 O_EXCL 重开。
         drop(dfd);
@@ -16893,9 +18940,14 @@ fn incremental_assemble(command: &MdCommand, dfd: File) -> Result<CommandOutput>
             // ---------- Incremental.c:347-458 步骤 5b：阵列已经有了 ----------
             let chosen_name = entry.path.clone().unwrap_or_else(|| entry.devnm.clone());
             let mut sra = inc_sysfs_read(&handle);
-            // 非 spare 的盘不能往正在跑的阵列里塞（候选没有 POLICY 行，
-            // policy_action_allows(act_re_add) 恒假）。
-            if current.disk_state() & (DISK_SYNC as u32) != 0 && runstop < 1 {
+            // Incremental.c:368-386：in_sync 的盘一般不能往正在跑的阵列里塞，但
+            // `action=re-add` 及以上（policy.c:592-599）就放行，g148 G1 实测的
+            // re-add/spare/force-spare 三种都从这里过。候选没有 external 元数据，
+            // `!st->ss->external` 恒真。
+            if current.disk_state() & (DISK_SYNC as u32) != 0
+                && !policy_action_allows(&action_policy, Some(current.ss_name()), ACT_RE_ADD)
+                && runstop < 1
+            {
                 if md_array_active(&handle) {
                     let _ = write!(
                         stderr,
@@ -16963,7 +19015,7 @@ fn incremental_assemble(command: &MdCommand, dfd: File) -> Result<CommandOutput>
             if current.array_state() & (SB_CLUSTERED as u32) != 0 {
                 state |= STATE_CLUSTER_ADD;
             }
-            let disk = KernelDiskInfo {
+            let mut disk = KernelDiskInfo {
                 number: current.disk_number() as i32,
                 major: rdev.0 as i32,
                 minor: rdev.1 as i32,
@@ -16985,18 +19037,29 @@ fn incremental_assemble(command: &MdCommand, dfd: File) -> Result<CommandOutput>
                     err = add_new_disk_error(&handle, disk);
                 }
             }
-            if let Err(error) = err {
+            // Incremental.c:434-449：EINVAL 且这块盘自认 in_sync 时，若 `action=force-spare`
+            // 就抹掉 SYNC 位重加一次（g148 的 action=force-spare 因此真把盘挂成了 spare、
+            // 返 0），不让才打那句 “can only add … force-spare is not set.”。
+            if let Err(error) = &err {
                 if error.raw_os_error() == Some(libc::EINVAL)
                     && current.disk_state() & (DISK_SYNC as u32) != 0
-                    && verbose >= 0
                 {
-                    // policy_action_allows(act_force_spare) 无 POLICY 行恒假，那句
-                    // “can only add … as a spare” 一定会打。
-                    let _ = write!(
-                        stderr,
-                        "mdadm: can only add {devname} to {chosen_name} as a spare, and force-spare is not set.\n"
-                    );
+                    if policy_action_allows(
+                        &action_policy,
+                        Some(current.ss_name()),
+                        ACT_FORCE_SPARE,
+                    ) {
+                        disk.state &= !(DISK_SYNC as i32);
+                        err = add_new_disk_error(&handle, disk);
+                    } else if verbose >= 0 {
+                        let _ = write!(
+                            stderr,
+                            "mdadm: can only add {devname} to {chosen_name} as a spare, and force-spare is not set.\n"
+                        );
+                    }
                 }
+            }
+            if let Err(error) = err {
                 let _ = write!(
                     stderr,
                     "mdadm: failed to add {devname} to existing array {chosen_name}: {}.\n",
@@ -17289,8 +19352,39 @@ fn incremental_assemble(command: &MdCommand, dfd: File) -> Result<CommandOutput>
         if let Some(text) = wait_for_node(&chosen_name, &mdfd) {
             stderr.push_str(&text);
         }
-        // Incremental.c:596-603 的 re-add 循环要 disk_action_allows(act_re_add)，没有
-        // POLICY 行时恒假，一句 “re-added to” 都打不出来。
+        // Incremental.c:596-603：刚拉起来的阵列里，每一个成员（不只是被 count_active 剔掉
+        // 的那几台）都要按各自的 `action=re-add` 门再 ADD_NEW_DISK 一次；这句 pr_err 不受
+        // verbose 约束。sysfs.c:293-336 的 GET_DEVS 不填 disk.number（xcalloc 之后恒 0），
+        // 内核拿它当 desc_nr，所以真被加回来的盘在 /proc/mdstat 里会显示成 [0]。
+        if let Some(array) = &sra {
+            for member in &array.members {
+                let mut notes = String::new();
+                let allowed = disk_action_allows(
+                    (member.major, member.minor),
+                    Some(current.ss_name()),
+                    ACT_RE_ADD,
+                    &mut notes,
+                );
+                stderr.push_str(&notes);
+                if !allowed {
+                    continue;
+                }
+                let disk = KernelDiskInfo {
+                    number: 0,
+                    major: member.major as i32,
+                    minor: member.minor as i32,
+                    raid_disk: member.raid_disk,
+                    state: member.state,
+                };
+                if add_new_disk_error(&mdfd, disk).is_ok() {
+                    let _ = write!(
+                        stderr,
+                        "mdadm: {} re-added to {chosen_name}\n",
+                        member.sys_name
+                    );
+                }
+            }
+        }
         0
     };
 
@@ -17469,27 +19563,64 @@ fn incremental_remove(command: &MdCommand) -> Result<CommandOutput> {
         let _ = fs::write(md_sysfs(&array).join("array_state"), "read-auto");
     }
     let file = open_block(&path, false)?;
+    // Incremental.c:1702-1708：给了 --path 就先把“这个盘位原来属于哪台阵列”写进
+    // /run/mdadm/failed-slots，饼干只在 map 里查得到该阵列（而且它还在 /proc/mdstat 里，
+    // map_by_devnm 的 mddev_busy 门）时才写。两句 pr_err 都不看 verbose，也都排在
+    // “set … faulty” 之前（g151 Q5）。
+    let cookie = command
+        .option("--path")
+        .map(|id_path| {
+            let entries = map_entries();
+            let live = map_live_names();
+            match map_by_devnm(&entries, &array, &live) {
+                Some(entry) => policy_save_path(id_path, entry),
+                None => String::new(),
+            }
+        })
+        .unwrap_or_default();
     let info = get_array_info(&file)?;
     let mut members = kernel_members(&file, &array);
-    ensure_redundant_array(&info)?;
+    ensure_redundant_array(&info).map_err(|error| error_with_prefix(error, &cookie))?;
     // Incremental.c:1717 传的是 disposition 'I'，而 Manage.c:1657 的 is_remove_safe 是
     // case 'f' 自己的门（只是 fallthrough 到 case 'I'），所以这条 --fail 不查它。
-    let member = find_member(&members, &device)?;
-    set_disk_faulty(&file, member_numbers(&member))?;
+    let member =
+        find_member(&members, &device).map_err(|error| error_with_prefix(error, &cookie))?;
+    set_disk_faulty(&file, member_numbers(&member))
+        .map_err(|error| error_with_prefix(error, &cookie))?;
     members = kernel_members(&file, &array);
-    manage_remove(&file, &mut members, &info, &device, false)?;
+    manage_remove(&file, &mut members, &info, &device, false)
+        .map_err(|error| error_with_prefix(error, &cookie))?;
     if verbosity(command) < 0 {
-        return Ok(CommandOutput::success(String::new()));
+        return Ok(CommandOutput {
+            stdout: String::new(),
+            stderr: cookie,
+            exit_code: 0,
+        });
     }
     // 上游 Incremental.c 传的是 devnm 与裸设备名，因此文案里不带 /dev/ 前缀。
     let stderr = format!(
-        "mdadm: set {device} faulty in {array}\nmdadm: hot removed {device} from {array}\n"
+        "{cookie}mdadm: set {device} faulty in {array}\nmdadm: hot removed {device} from {array}\n"
     );
     Ok(CommandOutput {
         stdout: String::new(),
         stderr,
         exit_code: 0,
     })
+}
+
+/// 上游的 pr_err 是边跑边打，候选的错误只能在返回时带一份 stderr：把已经积累的那段
+/// 拼到后面那个错误前面（非 Command 变体没有 stderr 可拼，只能原样交回）。
+fn error_with_prefix(error: RaidError, prefix: &str) -> RaidError {
+    if prefix.is_empty() {
+        return error;
+    }
+    match error {
+        RaidError::Command { code, stderr } => RaidError::Command {
+            code,
+            stderr: format!("{prefix}{stderr}"),
+        },
+        other => other,
+    }
 }
 
 /// WaitClean()（Monitor.c:1379-1394）的三条“归 0”规则，命中任意一条就不进等待循环：
@@ -22520,7 +24651,8 @@ mod tests {
                 sysfs: None,
             }
         }
-        let dev = |minor: u32| DeviceNumber { major: 7, minor };
+        let dev = |minor: u32| Some(DeviceNumber { major: 7, minor });
+        let none = None::<DeviceNumber>;
         let raid1 = ArrayInfo {
             level: 1,
             raid_disks: 2,
@@ -22559,6 +24691,37 @@ mod tests {
         assert!(remove_safe(&raid5, &five, dev(20)));
         // 已经缺了一台时再摘另一台就不够了（clean 也要 raid_disks-1 块）。
         assert!(!remove_safe(&raid5, &five[1..], dev(21)));
+        // 目标没被排掉（号码/分区写法，`devnm2devid(devname+5)` 返回 0）时，上游连这一半
+        // 预检都当成“其它盘还在”，最后一台 SYNC 盘也照样打下去（VM g156 E）。
+        assert!(remove_safe(&raid1, &half, none));
+        assert!(!remove_safe(&raid1, &half[1..], none));
+    }
+
+    #[test]
+    fn is_remove_safe_target_only_resolves_dev_path_names() {
+        // Manage.c:1299 的 `devname + 5`：只有 “/dev/” 开头且后面紧跟一个 /sys/block 目录名
+        // 的写法才能把目标从 avail[] 里剔掉，其余一律 devid=0（VM g156 E）。
+        assert_eq!(devnm2devid_tail("/dev/loop19"), Some("loop19"));
+        assert_eq!(devnm2devid_tail("/dev/sda1"), Some("sda1"));
+        // 号码写法与不足 6 个字符的写法：尾巴为空或越界。
+        assert_eq!(devnm2devid_tail("7:19"), None);
+        assert_eq!(devnm2devid_tail("12:20"), None);
+        assert_eq!(devnm2devid_tail("md121"), None);
+        // 6 个字符的裸名（`--fail loop19` 这种写法）削掉 5 个只剩最后一位，拼不出节点。
+        assert_eq!(devnm2devid_tail("loop19"), Some("9"));
+        // 带目录层的写法拼不出 /sys/block 下的节点，C 里 open 同样必败。
+        assert_eq!(devnm2devid_tail("/dev/disk/by-path/x"), None);
+        assert_eq!(devnm2devid_tail("/dev/md/data"), None);
+        // 真节点查不到就是“谁都不排除”：不存在的设备名与分区节点都走这一支。
+        assert_eq!(remove_safe_target("/dev/no-such-block-9"), None);
+        assert_eq!(remove_safe_target("/dev/loop"), None);
+        assert_eq!(remove_safe_target("7:19"), None);
+        // 裸名与 /dev/block/ 写法同样排不掉目标（前者尾巴只剩最后一位，后者尾巴带 ‘/’）。
+        assert_eq!(remove_safe_target("loop19"), None);
+        assert_eq!(remove_safe_target("/dev/block/7:19"), None);
+        // Manage.c:1541 dev_open() 拿“开不开得动”当分岔口；不存在的路径开不动，必然走
+        // stat_is_blkdev 那一支。
+        assert!(!dev_open_readable(Path::new("/dev/raidman-nosuch-dev")));
     }
 
     #[test]
@@ -22699,7 +24862,7 @@ mod tests {
             state: DISK_ACTIVE | DISK_SYNC,
         };
         let mut output = String::new();
-        write_detail_member(&mut output, &disk, Some(Path::new("/dev/loop13")), &info);
+        write_detail_member(&mut output, &disk, Some("/dev/loop13"), &info);
         assert_eq!(
             output,
             "       0       7       13        0      active sync   /dev/loop13\n"
@@ -22740,11 +24903,191 @@ mod tests {
             state: DISK_ACTIVE | DISK_SYNC | DISK_WRITEMOSTLY,
         };
         let mut output = String::new();
-        write_detail_member(&mut output, &disk, Some(Path::new("/dev/loop16")), &raid10);
+        write_detail_member(&mut output, &disk, Some("/dev/loop16"), &raid10);
         assert_eq!(
             output,
             "       3       7       16        3      active sync set-B writemostly   /dev/loop16\n"
         );
+    }
+
+    #[test]
+    fn select_dev_name_follows_map_dev_preferred_buckets() {
+        // lib.c:276 map_dev_preferred：preferred 桶（/dev/md/ 前缀或命中 prefer 子串）
+        // 优先，桶内取最短；否则 regular 最短；create 且两桶皆空回落 "MAJ:MIN"。
+        let entries: Vec<(String, u32, u32)> = [
+            "/dev/loop19",
+            "/dev/block/7:19",
+            "/dev/disk/by-diskseq/22138",
+            "/dev/md/g174named",
+        ]
+        .iter()
+        .map(|name| (name.to_string(), 7u32, 19u32))
+        .collect();
+        // 无 prefer：/dev/md/ 进 preferred 桶，胜过 regular 最短 /dev/loop19。
+        assert_eq!(
+            select_dev_name(&entries, 7, 19, false, None).as_deref(),
+            Some("/dev/md/g174named")
+        );
+        // prefer="/block/"：命中 /dev/block/7:19 进 preferred，短于 /dev/md/ 那条。
+        assert_eq!(
+            select_dev_name(&entries, 7, 19, false, Some("/block/")).as_deref(),
+            Some("/dev/block/7:19")
+        );
+        // prefer="/disk/"：命中 /dev/disk/by-diskseq/22138 与 /dev/md/ 同桶，取最短。
+        assert_eq!(
+            select_dev_name(&entries, 7, 19, false, Some("/disk/")).as_deref(),
+            Some("/dev/md/g174named")
+        );
+        // 只有 regular（无 /dev/md/、prefer 命中不了）：取最短 regular /dev/loop19。
+        let plain: Vec<(String, u32, u32)> = vec![
+            ("/dev/loop19".into(), 7, 19),
+            ("/dev/block/7:19".into(), 7, 19),
+        ];
+        assert_eq!(
+            select_dev_name(&plain, 7, 19, false, Some("/mapper/")).as_deref(),
+            Some("/dev/loop19")
+        );
+        // create=true 且查不到该 MAJ:MIN：回落 "MAJ:MIN"。
+        assert_eq!(
+            select_dev_name(&plain, 9, 0, true, None).as_deref(),
+            Some("9:0")
+        );
+        // create=false 且查不到：NULL。
+        assert_eq!(select_dev_name(&plain, 9, 0, false, None), None);
+        // map_dev_preferred 顶层：0:0 直接 NULL，不进扫描。
+        assert_eq!(map_dev_preferred(0, 0, true, Some("/block/")), None);
+    }
+
+    #[test]
+    fn apply_readd_devicesize_matches_super1_gate() {
+        // super1.c:1484-1495 UOPT_DEVICESIZE 的三门卡：
+        //   1. update 不是 "devicesize" → 不动；
+        //   2. super_offset >= data_offset → 1.0 那类尾邮位置，不动；
+        //   3. 否则 data_size 重写为 sectors - data_offset（misc->device_size 同单位）。
+        let mut sb = Superblock::create(
+            [7u8; 16],
+            "g175".into(),
+            1,
+            0,
+            128 * 1024 * 2,
+            0,
+            2,
+            2,
+            2048,
+            2,
+            &[],
+        );
+        sb.super_offset = 8;
+        sb.data_offset = 2048;
+        sb.data_size = 1000;
+        // 非 devicesize：无变化。
+        assert!(!apply_readd_devicesize(&mut sb, 262_144, None));
+        assert!(!apply_readd_devicesize(&mut sb, 262_144, Some("bbl")));
+        assert_eq!(sb.data_size, 1000);
+        // 1.2 上取 devicesize → data_size 变 262144-2048=260096，返回 true（store_super）。
+        assert!(apply_readd_devicesize(&mut sb, 262_144, Some("devicesize")));
+        assert_eq!(sb.data_size, 260_096);
+        // 1.0 上超级块在盘尾，super_offset >= data_offset → 直接 break，不改写。
+        sb.super_offset = 1_000_000;
+        sb.data_offset = 2048;
+        sb.data_size = 500;
+        assert!(!apply_readd_devicesize(
+            &mut sb,
+            262_144,
+            Some("devicesize")
+        ));
+        assert_eq!(sb.data_size, 500);
+        // 盘比 data_offset 还短 → saturating_sub 开开上界，不会 panic。
+        sb.super_offset = 8;
+        sb.data_offset = 2048;
+        sb.data_size = 999;
+        assert!(apply_readd_devicesize(&mut sb, 1024, Some("devicesize")));
+        assert_eq!(sb.data_size, 0);
+    }
+
+    #[test]
+    fn apply_readd_bbl_matches_super1_branches() {
+        // super1.c:1366-1427 UOPT_BBL/NO_BBL/FORCE_NO_BBL 的纯逻辑，VM g176 六例对齐。
+        let base = || {
+            let mut sb = Superblock::create(
+                [7u8; 16],
+                "g176".into(),
+                1,
+                0,
+                128 * 1024 * 2,
+                0,
+                2,
+                2,
+                2048,
+                2,
+                &[],
+            );
+            sb.super_offset = 8;
+            sb.data_offset = 2048;
+            sb.data_size = 260_096;
+            sb.feature_map = 0;
+            sb.bblog_shift = 0;
+            sb.bblog_size = 8;
+            sb.bblog_offset = 16;
+            sb
+        };
+        // 非 bbl 系取值：不动、rewrite=false、无 note。
+        let mut sb = base();
+        assert_eq!(apply_readd_bbl(&mut sb, None, "/dev/md121"), (false, None));
+        assert_eq!(
+            apply_readd_bbl(&mut sb, Some("devicesize"), "/dev/md121"),
+            (false, None)
+        );
+        assert_eq!((sb.bblog_size, sb.bblog_offset, sb.feature_map), (8, 16, 0));
+        // BBL 1.2 无位图：bb_offset 循环 16→80，size=8，feature_map 不动。
+        let mut sb = base();
+        let (rewrite, note) = apply_readd_bbl(&mut sb, Some("bbl"), "/dev/md121");
+        assert!(rewrite && note.is_none());
+        assert_eq!((sb.bblog_size, sb.bblog_offset, sb.feature_map), (8, 80, 0));
+        // BBL 1.0（super_offset >= data_offset）：else 支，空间够 → bblog_offset=-8。
+        let mut sb = base();
+        sb.super_offset = 100_000;
+        sb.data_offset = 2048;
+        sb.data_size = 90_000; // space = 100000-2048-90000 = 7952 >= 8
+        let (rewrite, note) = apply_readd_bbl(&mut sb, Some("bbl"), "/dev/md121");
+        assert!(rewrite && note.is_none());
+        assert_eq!((sb.bblog_size, sb.bblog_offset), (8, -8));
+        // NO_BBL 无 active bbl（feature 0）：归零 bblog_*。
+        let mut sb = base();
+        let (rewrite, note) = apply_readd_bbl(&mut sb, Some("no-bbl"), "/dev/md121");
+        assert!(rewrite && note.is_none());
+        assert_eq!((sb.bblog_size, sb.bblog_shift, sb.bblog_offset), (0, 0, 0));
+        // NO_BBL 撞 active bbl（feature BAD_BLOCKS）：只 pr_err、字段全不动、仍 rewrite。
+        let mut sb = base();
+        sb.feature_map = FEATURE_BAD_BLOCKS;
+        sb.bblog_shift = 3;
+        sb.bblog_size = 8;
+        sb.bblog_offset = 72;
+        let (rewrite, note) = apply_readd_bbl(&mut sb, Some("no-bbl"), "/dev/md121");
+        assert!(rewrite);
+        assert_eq!(
+            note.as_deref(),
+            Some("Cannot remove active bbl from /dev/md121")
+        );
+        assert_eq!(
+            (
+                sb.feature_map,
+                sb.bblog_shift,
+                sb.bblog_size,
+                sb.bblog_offset
+            ),
+            (FEATURE_BAD_BLOCKS, 3, 8, 72)
+        );
+        // FORCE_NO_BBL 撞 active bbl：清 BAD_BLOCKS 位 + 归零 bblog_*。
+        let mut sb = base();
+        sb.feature_map = FEATURE_BAD_BLOCKS | FEATURE_BITMAP_OFFSET;
+        sb.bblog_shift = 3;
+        sb.bblog_size = 8;
+        sb.bblog_offset = 72;
+        let (rewrite, note) = apply_readd_bbl(&mut sb, Some("force-no-bbl"), "/dev/md121");
+        assert!(rewrite && note.is_none());
+        assert_eq!(sb.feature_map, FEATURE_BITMAP_OFFSET);
+        assert_eq!((sb.bblog_size, sb.bblog_shift, sb.bblog_offset), (0, 0, 0));
     }
 
     #[test]
@@ -25732,6 +28075,504 @@ mod tests {
         assert!(matches!(meta.pinned_layout(), ForcedLayout::Super0(9)));
     }
 
+    /// policy.c:623-643 domain_merge_one()：插入后保持升序；同值不重复插。
+    #[test]
+    fn domain_merge_one_keeps_sorted_unique() {
+        let mut d: DomainList = Vec::new();
+        domain_merge_one(&mut d, "b");
+        domain_merge_one(&mut d, "a");
+        domain_merge_one(&mut d, "c");
+        domain_merge_one(&mut d, "a"); // 已有，不重复
+        assert_eq!(d, vec!["a".to_string(), "b".into(), "c".into()]);
+    }
+
+    /// policy.c:658-668 domain_merge()：metadata 过滤后并入。
+    /// `policy_action_scoped_meta(None, m)` 恒真（无 metadata= 的域条目匹配所有阵列）；
+    /// 有 metadata 时只匹配同名。
+    #[test]
+    fn domain_merge_applies_metadata_filter() {
+        let mut d: DomainList = Vec::new();
+        let entries = vec![
+            PolicyDomain {
+                metadata: None,
+                value: "x".into(),
+            },
+            PolicyDomain {
+                metadata: Some("1.x"),
+                value: "y".into(),
+            },
+            PolicyDomain {
+                metadata: Some("0.90"),
+                value: "z".into(),
+            },
+        ];
+        // metadata=Some("1.x") → x(None) 进, y(1.x) 进, z(0.90) 不进
+        domain_merge(&mut d, &entries, Some("1.x"));
+        assert_eq!(d, vec!["x".to_string(), "y".into()]);
+        // metadata=None → 全部进（None 匹配 None 的；Some("1.x") 也进，
+        // policy_action_scoped_meta(Some("1.x"), None) == true）
+        let mut d2: DomainList = Vec::new();
+        domain_merge(&mut d2, &entries, None);
+        assert_eq!(d2, vec!["x".to_string(), "y".into(), "z".into()]);
+    }
+
+    /// policy.c:670-697 domain_test()：
+    /// -1 = 设备无任何域条目；0 = 有域但不全命中；1 = 全命中。
+    #[test]
+    fn domain_test_three_states() {
+        // 无域条目 → -1
+        let empty_entries: Vec<PolicyDomain> = vec![];
+        let d_a: DomainList = vec!["a".into()];
+        assert_eq!(domain_test(&d_a, &empty_entries, None), -1);
+        // 设备域 {a}，阵列域 {a,b} → 1
+        let arr: DomainList = vec!["a".into(), "b".into()];
+        let dev = vec![PolicyDomain {
+            metadata: None,
+            value: "a".into(),
+        }];
+        assert_eq!(domain_test(&arr, &dev, None), 1);
+        // 设备域 {c}，阵列域 {a,b} → 0
+        let dev_c = vec![PolicyDomain {
+            metadata: None,
+            value: "c".into(),
+        }];
+        assert_eq!(domain_test(&arr, &dev_c, None), 0);
+        // 设备域 {a,b}，阵列域 {a} → b 不在 {a} → 0
+        let dev_ab = vec![
+            PolicyDomain {
+                metadata: None,
+                value: "a".into(),
+            },
+            PolicyDomain {
+                metadata: None,
+                value: "b".into(),
+            },
+        ];
+        let d_a: DomainList = vec!["a".into()];
+        assert_eq!(domain_test(&d_a, &dev_ab, None), 0);
+        // metadata 过滤：dev 有 Some("0.90") 域 "a"，metadata=Some("1.x") → 被过滤 → -1
+        let dev_scoped = vec![PolicyDomain {
+            metadata: Some("0.90"),
+            value: "a".into(),
+        }];
+        assert_eq!(domain_test(&arr, &dev_scoped, Some("1.x")), -1);
+    }
+
+    /// super0.c:1103-1140 match_metadata_desc0：0.90→90, 0.91→91, 0.9/0.swap→9，其余 None。
+    #[test]
+    fn match_metadata_desc0_all_versions() {
+        assert_eq!(match_metadata_desc0("0.90"), Some(90));
+        assert_eq!(match_metadata_desc0("0.91"), Some(91));
+        assert_eq!(match_metadata_desc0("0.9"), Some(9));
+        assert_eq!(match_metadata_desc0("0.swap"), Some(9));
+        assert_eq!(match_metadata_desc0("1.2"), None);
+        assert_eq!(match_metadata_desc0("default"), None);
+    }
+
+    /// super1.c:2385-2425 match_metadata_desc1：1.0→0, 1.1→1, 1.2→2, "1"/"default"→-1。
+    /// 前导零被剥掉（"01.2" == "1.2"）。
+    #[test]
+    fn match_metadata_desc1_all_versions() {
+        assert_eq!(match_metadata_desc1("1.0"), Some(0));
+        assert_eq!(match_metadata_desc1("1.00"), Some(0));
+        assert_eq!(match_metadata_desc1("1.1"), Some(1));
+        assert_eq!(match_metadata_desc1("1.01"), Some(1));
+        assert_eq!(match_metadata_desc1("1.2"), Some(2));
+        assert_eq!(match_metadata_desc1("1.02"), Some(2));
+        assert_eq!(match_metadata_desc1("1"), Some(-1));
+        // Ubuntu 4.3 的 DEFAULT_OLD_METADATA 未定义 → "default" → minor=2（同 1.2）
+        assert_eq!(match_metadata_desc1("default"), Some(2));
+        assert_eq!(match_metadata_desc1("01.2"), Some(2)); // 前导零
+        assert_eq!(match_metadata_desc1("0.90"), None);
+        assert_eq!(match_metadata_desc1("2.0"), None);
+    }
+
+    /// Incremental.c:836-1044 array_try_spare() 的 `spare_metadata()` 调用：
+    /// layout=None → 先试 desc0 再试 desc1；layout=Some(Super0) → 只试 desc0；Some(Super1) → desc1。
+    #[test]
+    fn spare_metadata_filters_by_layout_kind() {
+        // layout=None：认 0.90 和 1.2
+        assert_eq!(spare_metadata(None, "0.90"), Some(ForcedLayout::Super0(90)));
+        assert_eq!(spare_metadata(None, "1.2"), Some(ForcedLayout::Super1(2)));
+        assert_eq!(spare_metadata(None, "bogus"), None);
+        // layout=Some(Super0(_))：只认 0.90，不认 1.2
+        let s0 = ForcedLayout::Super0(90);
+        assert_eq!(
+            spare_metadata(Some(&s0), "0.90"),
+            Some(ForcedLayout::Super0(90))
+        );
+        assert_eq!(spare_metadata(Some(&s0), "1.2"), None);
+        // layout=Some(Super1(_))：只认 1.2，不认 0.90
+        let s1 = ForcedLayout::Super1(2);
+        assert_eq!(
+            spare_metadata(Some(&s1), "1.2"),
+            Some(ForcedLayout::Super1(2))
+        );
+        assert_eq!(spare_metadata(Some(&s1), "0.90"), None);
+    }
+
+    /// policy.c:242-257 path_part_split()：从末尾扫连续数字，剩 -5 个字符要正好 "-part"，
+    /// 且非数字前缀（stem）至少 5 个字符。
+    #[test]
+    fn path_part_split_edge_cases() {
+        assert_eq!(path_part_split("pci-1234-part7"), Some(("pci-1234", "7")));
+        // l=9 ≥ 5, path[4..9]="-part" → stem="disk" → 合法
+        assert_eq!(path_part_split("disk-part0"), Some(("disk", "0")));
+        assert_eq!(path_part_split("abcde-part0"), Some(("abcde", "0")));
+        assert_eq!(path_part_split("nopart"), None); // path[1..6]="opart" ≠ "-part"
+                                                     // l=5 → 5≥5, path[0..5]="-part" → stem="" → 合法（上游 l<5 才拒）
+        assert_eq!(path_part_split("-part1"), Some(("", "1")));
+        // l=6 → 6≥5, path[1..6]="-part" → stem="0" → 合法
+        assert_eq!(path_part_split("0-part1"), Some(("0", "1")));
+        // stem 不限长度（只要 l≥5）
+        assert_eq!(path_part_split("abc-part123"), Some(("abc", "123")));
+    }
+
+    /// policy.c:773-795 cookie_target()（policy_check_path 里的 fscanf）：
+    /// 需要 "%20s %x:%x:%x:%x" 五段；缺任何一段 → 返回转换字段数 < 5。
+    #[test]
+    fn cookie_target_parses_five_fields() {
+        let mut m = MapEntry {
+            devnm: String::new(),
+            metadata: String::new(),
+            uuid: [0; 4],
+            path: None,
+        };
+        // 完整五段
+        assert_eq!(cookie_target("1.2 dead:beef:cafe:babe\n", &mut m), 5);
+        assert_eq!(m.metadata, "1.2");
+        assert_eq!(m.uuid, [0xdead, 0xbeef, 0xcafe, 0xbabe]);
+        // 只有 metadata + 三段 hex → 4 段 → 返回 4
+        let mut m2 = MapEntry {
+            devnm: String::new(),
+            metadata: String::new(),
+            uuid: [0; 4],
+            path: None,
+        };
+        assert_eq!(cookie_target("1.2 aaaa:bbbb:cccc\n", &mut m2), 4);
+        // 25x 的 metadata → %20s 截断后剩 "xxxxx dead:..." → 'x' 非 hex → 只剩 1 段
+        let long_meta = format!("{} dead:beef:cafe:babe", "x".repeat(25));
+        let mut m3 = MapEntry {
+            devnm: String::new(),
+            metadata: String::new(),
+            uuid: [0; 4],
+            path: None,
+        };
+        assert_eq!(cookie_target(&long_meta, &mut m3), 1); // 第 21 字符是 'x' 非 hex
+        assert_eq!(m3.metadata.len(), 20); // 截断在 20
+    }
+
+    /// glibc scanf("%x") 的一次取值：可选 +/− 符号，可选 0x 前缀，至少一个 hex 位。
+    /// 超出 u32 的部分取低 32 位（strtoul → unsigned int 截断）。
+    #[test]
+    fn scan_hex_u32_edge_cases() {
+        assert_eq!(scan_hex_u32("dead"), Some((0xdead, 4)));
+        assert_eq!(scan_hex_u32("0xdead"), Some((0xdead, 6)));
+        assert_eq!(scan_hex_u32("+0xdead"), Some((0xdead, 7)));
+        assert_eq!(scan_hex_u32("-1"), Some((0xFFFFFFFF, 2))); // wrapping_neg
+        assert_eq!(scan_hex_u32("1FFFFFFFF"), Some((0xFFFFFFFF, 9))); // > u32 → saturate → low 32
+        assert_eq!(scan_hex_u32("xyz"), None);
+        assert_eq!(scan_hex_u32(""), None);
+    }
+
+    /// Incremental.c:1200-1227 is_bare()：头 4KiB 和尾 4KiB 都必须"全零/全0x5A/全0xFF"。
+    /// 候选在块设备上测试（通过 loop 设备或临时文件模拟）。
+    /// 这里只测纯逻辑：全零 → bare，首字节非零非0x5A非0xFF → not bare，首段不匀 → not bare。
+    #[test]
+    fn is_bare_first_non_zero_rejects() {
+        // is_bare(file) 需要真实 fd，这里用 /dev/null 或普通文件验证非块设备时 read 失败路径。
+        // 实际 bare 判断由 parity 在 VM 测试；这里仅确认 is_bare 在普通文件上不 panic。
+        let path = std::env::temp_dir().join(format!("raidman-isbare-{}", std::process::id()));
+        fs::write(&path, vec![0u8; 8192]).expect("写临时文件");
+        let file = File::open(&path).expect("打开临时文件");
+        // 普通文件不是块设备，但 is_bare 用 read/lseek 不依赖块设备 → 8K全0 → bare
+        assert!(is_bare(&file));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn is_bare_rejects_non_blank_first_byte() {
+        let path = std::env::temp_dir().join(format!("raidman-isbare2-{}", std::process::id()));
+        fs::write(&path, vec![0x42u8; 8192]).expect("写临时文件"); // 'B' != 0/5A/FF
+        let file = File::open(&path).expect("打开临时文件");
+        assert!(!is_bare(&file));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn is_bare_rejects_mixed_first_block() {
+        let path = std::env::temp_dir().join(format!("raidman-isbare3-{}", std::process::id()));
+        let mut data = vec![0u8; 8192];
+        data[100] = 1; // 首 4K 不全同
+        fs::write(&path, &data).expect("写临时文件");
+        let file = File::open(&path).expect("打开临时文件");
+        assert!(!is_bare(&file));
+        let _ = fs::remove_file(&path);
+    }
+
+    /// policy.c:43-76 pol_new() 里 metadata 归一化（policy_metadata_version）：
+    /// POLICY_METADATA_NAMES 六个全认；"1"/"1.0"/"1.1"/"1.2" 归一到 "1.x"；
+    /// 其余报 "unrecognised" 并退化为 "unknown"。
+    /// `reset_policy_bad_metadata()` 用于每个测试重置去重状态。
+    #[test]
+    fn policy_metadata_version_accepts_superlist_names() {
+        reset_policy_bad_metadata();
+        assert_eq!(
+            policy_metadata_version("0.90", 0, &mut String::new()),
+            Some("0.90")
+        );
+        assert_eq!(
+            policy_metadata_version("1.x", 1, &mut String::new()),
+            Some("1.x")
+        );
+        assert_eq!(
+            policy_metadata_version("ddf", 2, &mut String::new()),
+            Some("ddf")
+        );
+        assert_eq!(
+            policy_metadata_version("imsm", 3, &mut String::new()),
+            Some("imsm")
+        );
+        assert_eq!(
+            policy_metadata_version("mbr", 4, &mut String::new()),
+            Some("mbr")
+        );
+        assert_eq!(
+            policy_metadata_version("gpt", 5, &mut String::new()),
+            Some("gpt")
+        );
+        reset_policy_bad_metadata();
+        assert_eq!(
+            policy_metadata_version("1", 6, &mut String::new()),
+            Some("1.x")
+        );
+        assert_eq!(
+            policy_metadata_version("1.2", 7, &mut String::new()),
+            Some("1.x")
+        );
+        reset_policy_bad_metadata();
+        let mut notes = String::new();
+        // 候选 policy_metadata_version 自身返回 None（caller 用 .unwrap_or("unknown") 兜底）
+        assert_eq!(policy_metadata_version("9.9", 8, &mut notes), None);
+        assert!(notes.contains("metadata=9.9 unrecognised"));
+    }
+
+    /// parity-v57 incpol-bad-meta-dup：两条都带 `metadata=9.9` 的规则，上游 pol_merge()
+    /// （policy.c:300-311）对一条规则只拿同一个 metadata 指针调一次 pol_new（action/domain/auto
+    /// 三个键共用），一轮扫掠两句；候选原先按三个消费端拆成三轮，同一条规则播了三遍。
+    /// `policy_for_rules()` 是一轮扫掠的等价物，所以这里要回到两句。
+    #[test]
+    fn policy_sweep_reports_bad_metadata_once_per_rule() {
+        reset_policy_bad_metadata();
+        let rules = vec![
+            PolicyRule {
+                kinds: vec!["disk".into()],
+                metadata: Some("9.9".into()),
+                auto: Some("no".into()),
+                ..Default::default()
+            },
+            PolicyRule {
+                kinds: vec!["disk".into()],
+                metadata: Some("9.9".into()),
+                actions: vec!["spare".into()],
+                domains: vec!["A".into()],
+                ..Default::default()
+            },
+        ];
+        let mut notes = String::new();
+        let policy = policy_for_rules(&rules, None, "disk", &mut notes);
+        assert_eq!(
+            notes.matches("unrecognised - ignoring rule").count(),
+            2,
+            "{notes}"
+        );
+        // 认不出的版本被 pol_new 钉在 "unknown"（policy.c:66）：auto 条目整条丢弃，
+        // action/domain 条目仍然进链，只是对任何真实元数据都不再命中。
+        assert!(policy.auto.is_empty());
+        assert_eq!(
+            policy.actions,
+            vec![PolicyAction {
+                metadata: Some("unknown"),
+                value: "spare".into()
+            }]
+        );
+        assert_eq!(
+            policy.domains,
+            vec![PolicyDomain {
+                metadata: Some("unknown"),
+                value: "A".into()
+            }]
+        );
+        // 上游第二次 devid_policy() 仍然是两句（prev 只在相邻相同时才免播）。
+        let mut again = String::new();
+        policy_for_rules(&rules, None, "disk", &mut again);
+        assert_eq!(
+            again.matches("unrecognised - ignoring rule").count(),
+            2,
+            "{again}"
+        );
+    }
+
+    /// 没带 action/domain/auto 任一键的规则，pol_merge() 一次 pol_new 都不调 —— 那句
+    /// pr_err 也就不播（policy.c:300-311 的第二个循环只看这三个键）。
+    #[test]
+    fn policy_sweep_skips_rules_without_entries() {
+        reset_policy_bad_metadata();
+        let rules = vec![PolicyRule {
+            kinds: vec!["disk".into()],
+            metadata: Some("9.9".into()),
+            paths: vec!["nokey*".into()],
+            has_path: true,
+            ..Default::default()
+        }];
+        let mut notes = String::new();
+        let matched = vec!["nokey-0".to_string()];
+        let policy = policy_for_rules(&rules, Some(&matched), "disk", &mut notes);
+        assert!(notes.is_empty(), "{notes}");
+        assert!(policy.auto.is_empty() && policy.actions.is_empty() && policy.domains.is_empty());
+    }
+
+    /// `domain_policy_for_rules` 的纯函数层：
+    /// - 无路径规则（pathok=0 匹配所有）→ 域进 entries
+    /// - 有路径但不匹配 → 该规则域不进
+    /// - PART-POLICY 行追加 -partNN 后缀
+    #[test]
+    fn domain_policy_for_rules_scoping() {
+        let rules = vec![
+            PolicyRule {
+                paths: vec!["g153-mem*".into()],
+                domains: vec!["A".into()],
+                has_path: true,
+                ..Default::default()
+            },
+            PolicyRule {
+                paths: vec!["g153-bare*".into()],
+                domains: vec!["B".into()],
+                has_path: true,
+                ..Default::default()
+            },
+        ];
+        // 设备只有 g153-bare-0 路径 → rule2 命中 → 域=B
+        let mut notes = String::new();
+        let entries = domain_policy_for_rules(
+            &rules,
+            Some(&["g153-bare-0".to_string()]),
+            "disk",
+            &mut notes,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].value, "B");
+        // 设备匹配 g153-mem1-0 → rule1 命中 → 域=A
+        let entries2 = domain_policy_for_rules(
+            &rules,
+            Some(&["g153-mem1-0".to_string()]),
+            "disk",
+            &mut notes,
+        );
+        assert_eq!(entries2.len(), 1);
+        assert_eq!(entries2[0].value, "A");
+    }
+
+    #[test]
+    fn domain_policy_part_appends_suffix() {
+        // PART-POLICY 行：命中 path 后 domain 追加 "-partNN"
+        let rules = vec![PolicyRule {
+            paths: vec!["pci-*".into()], // glob * 匹配数字，不用 ".*" （fnmatch 是 glob 不是正则）
+            domains: vec!["X".into()],
+            has_path: true,
+            part: true,
+            kinds: vec!["disk".into()],
+            ..Default::default()
+        }];
+        let mut notes = String::new();
+        // 设备路径有 -part3 后缀
+        let entries = domain_policy_for_rules(
+            &rules,
+            Some(&["pci-1234-part3".to_string()]),
+            "part",
+            &mut notes,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].value, "X-3"); // pol_merge_part 追加 "-{part}"
+    }
+
+    /// super-intel.c:11280-11287：域名取自“这块盘挂的那块 Intel HBA 是什么驱动”，
+    /// 上游的 HBA 清单只收 Intel PCI 设备，所以四个名字之外的驱动一律不算命中（返回
+    /// None 让调用方继续往上找），最终兜底是 "unknown"。
+    #[test]
+    fn imsm_hba_domain_maps_known_drivers() {
+        assert_eq!(imsm_hba_domain("isci"), Some("isci"));
+        assert_eq!(imsm_hba_domain("ahci"), Some("ahci"));
+        assert_eq!(imsm_hba_domain("isw"), Some("ahci"));
+        assert_eq!(imsm_hba_domain("vmd"), Some("vmd"));
+        assert_eq!(imsm_hba_domain("nvme"), Some("nvme"));
+        // virtio/ata/... 不在上游那张表里
+        assert_eq!(imsm_hba_domain("virtio_blk"), None);
+    }
+
+    /// 上游第一段是 `stat("/dev/disk/by-path/" + paths[0])`，链接不存在时 drv 保持 NULL
+    /// → 不注入任何域。g154 A3（有 path= 规则但这块盘没有 by-path 链接 → 静默 rc=1）
+    /// 靠这一条兜住。
+    #[test]
+    fn controller_domain_needs_a_live_by_path_link() {
+        assert_eq!(
+            disk_controller_domain("raidman-no-such-by-path-link", (7, 1)),
+            None
+        );
+    }
+
+    /// g154 A1 的核心：注入的那条域挂在 metadata=imsm 上，对 1.x 阵列
+    /// `pol_for_each` 直接过滤掉 → domain_test 一个域都没看到 → 返回 -1 →
+    /// `!= 1` 成立 → array_try_spare 报 “not in a compatible domain”。
+    /// 而 metadata=None 的消费端（Assemble.c:588 的浮动 spare 门）会把它算进去，
+    /// 于是同一个域集是 0（有域但不命中）。
+    #[test]
+    fn injected_controller_domain_is_scoped_to_imsm_metadata() {
+        let array: DomainList = vec!["A".into()];
+        let entries = vec![PolicyDomain {
+            metadata: Some(IMSM_DOMAIN_METADATA),
+            value: "unknown".into(),
+        }];
+        assert_eq!(domain_test(&array, &entries, Some("1.x")), -1);
+        assert_eq!(domain_test(&array, &entries, Some("0.90")), -1);
+        assert_eq!(domain_test(&array, &entries, None), 0);
+        // 查 imsm 时它才算数（域集对得上才给 1）
+        let imsm_array: DomainList = vec!["unknown".into()];
+        assert_eq!(domain_test(&imsm_array, &entries, Some("imsm")), 1);
+    }
+
+    /// 注入之后必须重新走一遍 pol_sort+pol_dedup：域名可能比规则域小写序更靠后，
+    /// 而 domain_test 的单向游标要求整条链升序。
+    #[test]
+    fn sort_policy_domains_reorders_injected_entry() {
+        let mut entries = vec![
+            PolicyDomain {
+                metadata: None,
+                value: "B".into(),
+            },
+            PolicyDomain {
+                metadata: Some(IMSM_DOMAIN_METADATA),
+                value: "ahci".into(),
+            },
+            PolicyDomain {
+                metadata: None,
+                value: "A".into(),
+            },
+            PolicyDomain {
+                metadata: None,
+                value: "A".into(),
+            },
+        ];
+        sort_policy_domains(&mut entries);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "B", "ahci"]
+        );
+    }
+
     /// sysfs_init(mdi, fd, NULL)（sysfs.c:100-124）：不是块设备、或者
     /// /sys/block/<devnm>/md 不是目录都算失败，整次 sysfs_read 给 NULL；
     /// Incremental.c:387 的 `if (!sra) { rv = 2; }` 就是这么落地的。
@@ -25743,5 +28584,290 @@ mod tests {
         assert!(inc_devnm(&file).is_none());
         assert!(inc_sysfs_read(&file).is_none());
         let _ = fs::remove_file(&path);
+    }
+
+    /// g164 A–F 六组钉住的域门发落表（Assemble.c:587-601）：`inargv` 那一支只排除
+    /// “有域但域不符”（dt == 0），所以 A（dt=-1，spare 压根没域）和 B（dt=1）都收，
+    /// C（注入域 unknown 让 dt 回 0）丢；扫描那一支只认 dt == 1，于是 E 收、F 丢。
+    #[test]
+    fn floating_spare_gate_matches_g164_matrix() {
+        // A / B / C：命令行点名
+        assert!(floating_spare_kept(true, -1));
+        assert!(floating_spare_kept(true, 1));
+        assert!(!floating_spare_kept(true, 0));
+        // E / F：--scan 扫到
+        assert!(floating_spare_kept(false, 1));
+        assert!(!floating_spare_kept(false, -1));
+        assert!(!floating_spare_kept(false, 0));
+    }
+
+    /// Assemble.c:560-565 的收养门 + g165 G 组的反面：inargv=1、只给一块全 0 set_uuid 的
+    /// 备盘时两条都不满足（不是自动装配、--uuid 也没写成全 0），盘进不了成员组，
+    /// select_devices 只能交回空表 → Assemble.c:1461 静默返 2。
+    #[test]
+    fn floating_spare_adoption_needs_auto_or_zero_uuid_ident() {
+        assert!(floating_spare_adopted(true, false));
+        assert!(floating_spare_adopted(false, true));
+        assert!(!floating_spare_adopted(false, false));
+    }
+
+    /// util.c:692-724 stat_is_blkdev()：Assemble.c:584 用它把“stat 不到 / 不是块设备”的
+    /// 备盘判成 used=2（往后几轮都不重探），候选同样只在这种形状上不给设备号。
+    #[test]
+    fn stat_block_numbers_needs_a_real_block_device() {
+        assert_eq!(
+            stat_block_numbers(Path::new("/definitely-not-here/raidman")),
+            None
+        );
+        let path = std::env::temp_dir().join(format!("raidman-stat-blk-{}", std::process::id()));
+        fs::write(&path, b"x").expect("临时文件");
+        assert_eq!(stat_block_numbers(&path), None);
+        let _ = fs::remove_file(&path);
+        // 字符设备也不是（域门要的是真块设备的 maj:min）
+        if Path::new("/dev/null").exists() {
+            assert_eq!(stat_block_numbers(Path::new("/dev/null")), None);
+        }
+    }
+
+    /// 造一盘带内部位图的“设备”：1.x 超级块 + `slots` 个节点槽，每槽一页，开头 256 字节
+    /// 是同一份 bitmap_super（version/nodes/cluster_name 按参数摆），body 铺 `fill`，让
+    /// “有没有被重写”一眼可辨。write_bitmap1/is_bitmap_dirty 只做 aligned_read/aligned_write，
+    /// 普通文件就够，不必是块设备。交回（文件, 重新 scan 出的超级块, 0 号槽偏移, 槽距）。
+    fn bitmap_disk(
+        minor: u32,
+        version: u32,
+        nodes: u32,
+        name: &str,
+        slots: u32,
+        fill: u8,
+    ) -> (File, Superblock, u64, u64) {
+        let sectors = 2 * 1024 * 1024;
+        let mut superblock = Superblock::create(
+            [7; 16],
+            "raidman:1".into(),
+            1,
+            0,
+            262_144,
+            0,
+            2,
+            4,
+            2048,
+            minor,
+            &[],
+        );
+        let mut area = superblock
+            .add_internal_bitmap(None, 5, 0, 262_144, true, version)
+            .expect("位图区算得出来");
+        area[BITMAP_NODES_OFFSET..BITMAP_NODES_OFFSET + 4].copy_from_slice(&nodes.to_le_bytes());
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(63);
+        area[BITMAP_CLUSTER_NAME_OFFSET..BITMAP_CLUSTER_NAME_OFFSET + len]
+            .copy_from_slice(&bytes[..len]);
+        let mut header = [0u8; BITMAP_SUPER_BYTES];
+        header.copy_from_slice(&area[..BITMAP_SUPER_BYTES]);
+        superblock.bitmap_header = Some(header);
+        let position = superblock.internal_bitmap_position().expect("有位区");
+        let (sync_size, chunk) = (
+            u64::from_le_bytes(area[40..48].try_into().unwrap()),
+            u32::from_le_bytes(area[52..56].try_into().unwrap()),
+        );
+        let stride = calc_bitmap_size(sync_size, chunk, 4096);
+        assert_eq!(stride as usize, area.len(), "测试现场的槽距应等于写入长度");
+        let file = tempfile::tempfile().expect("tempfile");
+        file.set_len(sectors * 512).expect("set_len");
+        file.write_all_at(superblock.raw_bytes(), superblock.super_offset * 512)
+            .expect("写超级块");
+        for slot in 0..slots.max(1) {
+            let mut block = vec![fill; area.len()];
+            block[..BITMAP_SUPER_BYTES].copy_from_slice(&area[..BITMAP_SUPER_BYTES]);
+            file.write_all_at(&block, position + stride * u64::from(slot))
+                .expect("写位区");
+        }
+        let loaded = Superblock::scan(&file, sectors, false)
+            .expect("scan")
+            .expect("超级块读得到");
+        (file, loaded, position, stride)
+    }
+
+    /// super1.c:2694-2701 + 2774-2815：NameUpdate 改完 cluster_name 仍要把 0..nodes 每一槽
+    /// 整段重写（0 号槽全 0xFF、其余全 0x00，开头 256 字节都是新头）。只给
+    /// `--update=home-cluster` 不给 `--home-cluster` 时 memset/strncpy 都不走，位区照样重写
+    /// （VM g170 V1/V2）。
+    #[test]
+    fn write_bitmap1_name_update_rewrites_every_node_slot() {
+        let (file, superblock, position, stride) =
+            bitmap_disk(2, BITMAP_MAJOR_CLUSTERED, 3, "old", 3, 0x5a);
+        let (head, notes) = write_bitmap1(
+            &file,
+            &superblock,
+            BitmapUpdate::Name(Some("g170hc".to_string())),
+        )
+        .expect("NameUpdate 不该失败");
+        assert!(notes.is_empty(), "实际：{notes}");
+        assert_eq!(
+            &head[BITMAP_CLUSTER_NAME_OFFSET..BITMAP_CLUSTER_NAME_OFFSET + 6],
+            b"g170hc"
+        );
+        assert_eq!(
+            &head[BITMAP_NODES_OFFSET..BITMAP_NODES_OFFSET + 4],
+            &3u32.to_le_bytes()
+        );
+        for slot in 0..3u64 {
+            let block = aligned_read(&file, position + stride * slot, 512).expect("读槽");
+            assert_eq!(
+                &block[..4],
+                &BITMAP_MAGIC.to_le_bytes(),
+                "槽 {slot} 的 magic"
+            );
+            assert_eq!(&block[72..78], b"g170hc", "槽 {slot} 的名字");
+            let expect = if slot == 0 { 0xff } else { 0x00 };
+            assert_eq!(block[300], expect, "槽 {slot} 的位图字节");
+        }
+        // 不给名字：头原样，位区照样重写。
+        let (file, superblock, position, stride) =
+            bitmap_disk(2, BITMAP_MAJOR_CLUSTERED, 2, "keep", 2, 0x5a);
+        let (head, notes) =
+            write_bitmap1(&file, &superblock, BitmapUpdate::Name(None)).expect("bare");
+        assert!(notes.is_empty());
+        assert_eq!(
+            &head[BITMAP_CLUSTER_NAME_OFFSET..BITMAP_CLUSTER_NAME_OFFSET + 4],
+            b"keep"
+        );
+        assert_eq!(aligned_read(&file, position, 512).unwrap()[300], 0xff);
+        assert_eq!(
+            aligned_read(&file, position + stride, 512).unwrap()[300],
+            0x00
+        );
+    }
+
+    /// super1.c:2702-2761 write_bitmap1(NodeNumUpdate) 的五条分支，逐条对应 VM g170 的
+    /// V3/V5/V6/V7/V8 真值。
+    #[test]
+    fn write_bitmap1_node_num_update_branches() {
+        // 非集群位图（version 4）：只警告一句，nodes 不动，然后照样重写 0 号槽（g170 V3）。
+        let (file, superblock, position, _) = bitmap_disk(2, BITMAP_MAJOR_HI, 0, "", 2, 0x5a);
+        let (head, notes) =
+            write_bitmap1(&file, &superblock, BitmapUpdate::Nodes(3)).expect("v4 照样重写");
+        assert_eq!(
+            notes,
+            "mdadm: Warning: --nodes option is only suitable for clustered bitmap\n"
+        );
+        assert_eq!(
+            &head[BITMAP_NODES_OFFSET..BITMAP_NODES_OFFSET + 4],
+            &0u32.to_le_bytes()
+        );
+        assert_eq!(aligned_read(&file, position, 512).unwrap()[300], 0xff);
+
+        // 1.0/1.1 上的集群位图：-EINVAL，而且一个字节都不写（g170 V7）。
+        let (file, superblock, position, _) =
+            bitmap_disk(1, BITMAP_MAJOR_CLUSTERED, 2, "hc", 2, 0x5a);
+        let notes = write_bitmap1(&file, &superblock, BitmapUpdate::Nodes(3)).unwrap_err();
+        assert_eq!(
+            notes,
+            "mdadm: Warning: cluster md only works with superblock 1.2\n"
+        );
+        assert_eq!(aligned_read(&file, position, 512).unwrap()[300], 0x5a);
+
+        // 节点数没往上调：不查空间，只改 nodes，并且只重写新的那几个槽（g170 V5）。
+        let (file, superblock, position, stride) =
+            bitmap_disk(2, BITMAP_MAJOR_CLUSTERED, 8, "hc", 8, 0x5a);
+        let (head, notes) =
+            write_bitmap1(&file, &superblock, BitmapUpdate::Nodes(3)).expect("下调");
+        assert!(notes.is_empty());
+        assert_eq!(
+            &head[BITMAP_NODES_OFFSET..BITMAP_NODES_OFFSET + 4],
+            &3u32.to_le_bytes()
+        );
+        assert_eq!(
+            aligned_read(&file, position + 2 * stride, 512).unwrap()[300],
+            0x00
+        );
+        assert_eq!(
+            aligned_read(&file, position + 3 * stride, 512).unwrap()[300],
+            0x5a
+        );
+
+        // 往上调要查位区：1.2 默认 data_offset=2048、super_offset=8，每节点 4096 字节，
+        // 上限就是 (512*2040-4096)/4096 = 254（g170 V6 用的是 64，这里拿越界那一路）。
+        let (file, superblock, position, _) =
+            bitmap_disk(2, BITMAP_MAJOR_CLUSTERED, 2, "hc", 4, 0x5a);
+        let notes = write_bitmap1(&file, &superblock, BitmapUpdate::Nodes(255)).unwrap_err();
+        assert_eq!(
+            notes,
+            "mdadm: Warning: The max num of nodes can't exceed 254\n"
+        );
+        assert_eq!(aligned_read(&file, position, 512).unwrap()[300], 0x5a);
+
+        // 合法上调：写出四槽，头里的 nodes 跟着变（g170 V4/V6）。
+        let (file, superblock, position, stride) =
+            bitmap_disk(2, BITMAP_MAJOR_CLUSTERED, 2, "hc", 4, 0x5a);
+        let (head, notes) =
+            write_bitmap1(&file, &superblock, BitmapUpdate::Nodes(4)).expect("上调");
+        assert!(notes.is_empty());
+        assert_eq!(
+            &head[BITMAP_NODES_OFFSET..BITMAP_NODES_OFFSET + 4],
+            &4u32.to_le_bytes()
+        );
+        for slot in 0..4u64 {
+            let block = aligned_read(&file, position + stride * slot, 512).unwrap();
+            assert_eq!(&block[..4], &BITMAP_MAGIC.to_le_bytes(), "槽 {slot}");
+        }
+
+        // 盘上根本没位图：locate_bitmap1(0) 返 -1 → Error: Invalid bitmap + -EINVAL，
+        // 位区一个字都不写（g170 V8）。
+        let (file, mut superblock, position, _) =
+            bitmap_disk(2, BITMAP_MAJOR_CLUSTERED, 2, "hc", 2, 0x5a);
+        superblock.feature_map &= !FEATURE_BITMAP_OFFSET;
+        let notes = write_bitmap1(&file, &superblock, BitmapUpdate::Nodes(3)).unwrap_err();
+        assert_eq!(notes, "mdadm: Error: Invalid bitmap\n");
+        assert_eq!(aligned_read(&file, position, 512).unwrap()[300], 0x5a);
+    }
+
+    /// super0.c:1219-1266：0.90 的 write_bitmap0 不看 update 取值、不看位图在不在，
+    /// 固定从尾部超级块之后写满 60KiB（首页开头 256 字节是缓冲区里那份 bitmap_super，
+    /// 循环里重填时不再补它）。VM g170 V10/V11。
+    #[test]
+    fn write_bitmap0_lays_sixty_kib_of_dirty_bits() {
+        let file = tempfile::tempfile().expect("tempfile");
+        let sectors = 2048;
+        file.set_len(sectors * 512).expect("set_len");
+        let super_start = Super0::super_offset_sectors(sectors).expect("够大");
+        let mut page = vec![0x5au8; SUPERBLOCK_SIZE];
+        page[..4].copy_from_slice(&BITMAP_MAGIC.to_le_bytes());
+        page[68..72].copy_from_slice(&3u32.to_le_bytes());
+        assert!(write_bitmap0(&file, &page, super_start));
+        let base = super_start * 512 + SUPERBLOCK_SIZE as u64;
+        let head = aligned_read(&file, base, 256).expect("读首页");
+        assert_eq!(&head[..4], &BITMAP_MAGIC.to_le_bytes());
+        assert_eq!(&head[68..72], &3u32.to_le_bytes());
+        assert_eq!(aligned_read(&file, base + 300, 8).unwrap()[0], 0xff);
+        assert_eq!(
+            aligned_read(&file, base + 60 * 1024 - 8, 8).unwrap()[0],
+            0xff
+        );
+        // 60KiB 之外不动：读出来是空。
+        assert!(aligned_read(&file, base + 60 * 1024, 8).unwrap().is_empty());
+    }
+
+    /// bitmap.c:369 IsBitmapDirty()：逐节点槽数脏位，任一槽脏就是脏；打不开、读不满
+    /// 256 字节、magic 不对都走上游那条 `return -1`，对 super1.c:1362 的
+    /// `!IsBitmapDirty()` 同样算“脏”。g168-S10 的 events 差就系在这一句上。
+    #[test]
+    fn is_bitmap_dirty_walks_cluster_node_slots() {
+        // 现场全铺 0x5A → 0 号槽就有脏位。
+        let (file, superblock, _, _) = bitmap_disk(2, BITMAP_MAJOR_CLUSTERED, 3, "hc", 3, 0x5a);
+        assert!(is_bitmap_dirty(&file, &superblock));
+        // 每槽都清零 → 不脏，--update=no-bitmap 这时才推 resync_offset。
+        let (file, superblock, position, stride) =
+            bitmap_disk(2, BITMAP_MAJOR_CLUSTERED, 3, "hc", 3, 0x00);
+        assert!(!is_bitmap_dirty(&file, &superblock));
+        // 只有 2 号槽脏：循环必须走到第三槽，不能只看 0 号槽就收手。
+        file.write_all_at(&[0xffu8; 512], position + 2 * stride + 256)
+            .expect("改 2 号槽");
+        assert!(is_bitmap_dirty(&file, &superblock));
+        // 位图不在（特征位被 load_super1 清掉）→ 上游在 bitmap_file_open 就返 -1。
+        let (file, mut superblock, _, _) = bitmap_disk(2, BITMAP_MAJOR_CLUSTERED, 3, "hc", 3, 0x00);
+        superblock.feature_map &= !FEATURE_BITMAP_OFFSET;
+        assert!(is_bitmap_dirty(&file, &superblock));
     }
 }

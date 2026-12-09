@@ -500,6 +500,19 @@ pub fn set_disk_faulty(file: &File, device: DeviceNumber) -> Result<()> {
     ioctl_result("SET_DISK_FAULTY", result)
 }
 
+/// Manage.c:1667-1677 的 'f' 分支要拿 errno 自己拼文案（还要区分 EBUSY 与否决定退 1 还是
+/// 退 2），所以把 io::Error 原样交回调用方，不走 ioctl_error 的通用文本。
+pub fn set_disk_faulty_error(
+    file: &File,
+    device: DeviceNumber,
+) -> std::result::Result<(), io::Error> {
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), SET_DISK_FAULTY, device.as_dev_t()) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// util.c:1862-1877 hot_remove_disk()：HOT_REMOVE_DISK 撞上在途 IO 会以 EBUSY 失败，
 /// 上游按 force 决定重试预算（force=0 → 5 次、force=1 → 500 次，每次 10ms，即注释
 /// 里的 50ms / 5s）后把 errno 原样留给调用方拼 “hot remove failed for %s: %s”。

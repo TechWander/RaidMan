@@ -134,6 +134,13 @@ pub struct AssembleUpdateContext<'a> {
     /// 盘上 bitmap_super 的 (sync_size 扇区, chunksize 字节)；super1.c:1194 把位图
     /// 超级块固定放在缓冲区里超级块之后 4KiB 处，只有真读到位图才有值
     pub bitmap: Option<(u64, u32)>,
+    /// 同一份 bitmap_super 的 version。load_super1 没读位图时上游那块缓冲区是未初始化
+    /// 的，实测取 0（新映射的页），候选也按 0 处理。
+    pub bitmap_version: u32,
+    /// bitmap.c:356 IsBitmapDirty() 的 “非 0” 结论：集群位图的任一节点槽查出脏位算脏，
+    /// 中途打不开 / 读不满 256 字节 / magic 不对走的是上游那条 `return -1`，对
+    /// super1.c:1362 的 `!IsBitmapDirty(devname)` 同样是假。--update=no-bitmap 那一支要用。
+    pub bitmap_dirty: bool,
     /// load_super1 交给 `misc->device_size` 的整盘扇区数（super1.c:2341-2350），只有
     /// --update=devicesize 会读它
     pub device_sectors: u64,
@@ -219,6 +226,18 @@ pub fn metadata_minor_from_super_offset(super_offset: u64) -> u32 {
 pub const BITMAP_MAGIC: u32 = 0x6d746962;
 /// bitmap.h:13 BITMAP_MAJOR_HI，非 cluster-md 的位图版本；clustered 是 5。
 pub const BITMAP_MAJOR_HI: u32 = 4;
+/// bitmap.h:166 cluster_name[] 在 bitmap_super_s 里的偏移，紧跟 nodes（68）之后，
+/// 定长 64 字节。examine_super1/detail_super1 的 Cluster Name 与 write_bitmap1 的
+/// NameUpdate 都只动这一段。
+pub(crate) const BITMAP_CLUSTER_NAME_OFFSET: usize = 72;
+/// bitmap.h:165 nodes 在 bitmap_super_s 里的偏移，也是 examine_super1 那句
+/// Cluster Name 的开关（`bms->nodes > 0`）。
+pub(crate) const BITMAP_NODES_OFFSET: usize = 68;
+/// bitmap.h:149 version 在 bitmap_super_s 里的偏移。
+pub(crate) const BITMAP_VERSION_OFFSET: usize = 4;
+/// bitmap.h:14 BITMAP_MAJOR_CLUSTERED，cluster-md 每节点一份位图的版本号。
+/// super1.c:1362（--update=no-bitmap）与 super1.c:2704-2712（write_bitmap1）都拿它作门。
+pub const BITMAP_MAJOR_CLUSTERED: u32 = 5;
 /// bitmap.h:148 bitmap_super_s 的长度，位图区的开头 256 字节。公开给 `Superblock` 的
 /// `bitmap_header` 字段当数组长度用（load_super1 读进 sb+4096 的正是这一段）。
 pub const BITMAP_SUPER_BYTES: usize = 256;
@@ -305,7 +324,7 @@ pub fn bitmap_file_contents(
 
 /// super1.c:177 calc_bitmap_size()：位图区总字节数 = 256 字节位图超级块 + 位图数据，
 /// 再按 boundary（4096 或 512）向上取整。
-fn calc_bitmap_size(sync_size_sectors: u64, chunk_bytes: u32, boundary: u64) -> u64 {
+pub fn calc_bitmap_size(sync_size_sectors: u64, chunk_bytes: u32, boundary: u64) -> u64 {
     let bytes = (bitmap_bits(sync_size_sectors, u64::from(chunk_bytes)) + 7) / 8
         + BITMAP_SUPER_BYTES as u64;
     (bytes + boundary - 1) / boundary * boundary
@@ -779,6 +798,47 @@ impl Superblock {
         Some(header)
     }
 
+    /// bms->version（bitmap.h:150）。盘上没有有效的内部位图超级块时返 0：上游
+    /// load_super1 不读位图时根本不动那块缓冲区，实测（VM g168）拿到的是新映射页的 0。
+    pub fn bitmap_version(&self) -> u32 {
+        self.bitmap_header
+            .as_ref()
+            .map_or(0, |header| le32(header, BITMAP_VERSION_OFFSET))
+    }
+
+    /// examine_super1（super1.c:358-360）与 detail_super1（super1.c:856-858）那句
+    /// Cluster Name 的共同门：`bms->nodes > 0 && (feature_map & MD_FEATURE_BITMAP_OFFSET)`。
+    /// 交回 (nodes, cluster_name)；名字按 C 字符串截到第一个 NUL，`%-64s` 的向右补齐
+    /// 由调用方做。
+    pub fn cluster_bitmap(&self) -> Option<(u32, String)> {
+        let header = self.bitmap_header.as_ref()?;
+        if self.feature_map & FEATURE_BITMAP_OFFSET == 0 {
+            return None;
+        }
+        let nodes = le32(header, BITMAP_NODES_OFFSET);
+        if nodes == 0 {
+            return None;
+        }
+        let name = &header[BITMAP_CLUSTER_NAME_OFFSET..BITMAP_CLUSTER_NAME_OFFSET + 64];
+        let len = name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(name.len());
+        Some((nodes, String::from_utf8_lossy(&name[..len]).into_owned()))
+    }
+
+    /// super1.c:1378 `calc_bitmap_size(bms, 4096) >> 9` 需要的位图几何：从已读入的
+    /// bitmap_super 取 sync_size@40（扇区）与 chunksize@52（字节）。没有内部位图头或
+    /// chunk 为 0 时返 None，调用方按“无位图、bm_sectors=0”处理。
+    pub(crate) fn bitmap_geometry(&self) -> Option<(u64, u32)> {
+        let header = self.bitmap_header?;
+        let chunksize = le32(&header, 52);
+        if chunksize == 0 {
+            return None;
+        }
+        Some((le64(&header, 40), chunksize))
+    }
+
     /// write_bitmap1(NodeNumUpdate)（super1.c:2682-2818）给 --add 新盘写的那整段位区：
     /// 长度是 calc_bitmap_size(sync_size, chunksize, boundary)，boundary 按 bitmap_offset
     /// 有没有 8 扇区对齐取 4096/512；内容是整片 0xFF（新位图全脏），只有开头 256 字节换成
@@ -1000,7 +1060,7 @@ impl Superblock {
 
     /// super1.c:130/59-61：ppl 与 bitmap_offset 共用同一个 __le32（union），低 16 位是
     /// ppl.offset（相对超级块起点的带符号扇区数），高 16 位是 ppl.size（扇区数）。
-    fn ppl_pair(&self) -> (i16, u16) {
+    pub(crate) fn ppl_pair(&self) -> (i16, u16) {
         let packed = self.bitmap_offset as u32;
         ((packed as u16) as i16, (packed >> 16) as u16)
     }
@@ -1010,7 +1070,7 @@ impl Superblock {
     }
 
     /// super1.c:308 md_feature_any_ppl_on()：PPL 与 multiple-PPL 两个位任一置位。
-    fn any_ppl_on(&self) -> bool {
+    pub(crate) fn any_ppl_on(&self) -> bool {
         self.feature_map & (FEATURE_PPL | FEATURE_MULTIPLE_PPLS) != 0
     }
 
@@ -1062,9 +1122,16 @@ impl Superblock {
             AssembleUpdate::Uuid => self.array_uuid = context.uuid,
             // super1.c:1351-1354：让内核重做 resync。
             AssembleUpdate::Resync => self.resync_offset = 0,
-            // super1.c:1361-1365：位图版本是 BITMAP_MAJOR_CLUSTERED 且盘不脏时还要把
-            // resync_offset 设回 MaxSector；候选只写 BITMAP_MAJOR_HI(4)，走不到那一支。
-            AssembleUpdate::NoBitmap => self.feature_map &= !FEATURE_BITMAP_OFFSET,
+            // super1.c:1361-1365：位图版本是 BITMAP_MAJOR_CLUSTERED(5) 且盘上不脏时，除
+            // 了清特征位还要把 resync_offset 推回 MaxSector，装配后就不做整阵 resync。
+            // 候选自己只写 version 4，进这一支要靠 crafted 现场（VM g168-S10：漏掉它会让
+            // 第二台盘的 events 比上游多 1，因为内核真去做了一次 resync）。
+            AssembleUpdate::NoBitmap => {
+                self.feature_map &= !FEATURE_BITMAP_OFFSET;
+                if context.bitmap_version == BITMAP_MAJOR_CLUSTERED && !context.bitmap_dirty {
+                    self.resync_offset = MAX_SECTOR;
+                }
+            }
             // super1.c:1484-1495：超级块在数据区之前（1.1/1.2）才把 data_size 改成
             // “整盘扇区数减 data_offset”，1.0 直接什么都不做（校验和仍会重算）。
             AssembleUpdate::DeviceSize => {
@@ -1529,6 +1596,11 @@ impl Superblock {
             local_host_note(&self.name)
         )
         .ok();
+        // super1.c:358-360：只有 cluster-md 位图（bms->nodes > 0）才多这一行，%-64s 向右
+        // 补到 64 列，行尾那串空格是真在 stdout 上的。
+        if let Some((_, name)) = self.cluster_bitmap() {
+            writeln!(output, "   Cluster Name : {name:<64}").ok();
+        }
         writeln!(output, "  Creation Time : {}", format_time(self.ctime)).ok();
         writeln!(output, "     Raid Level : {}", self.level_name()).ok();
         writeln!(output, "   Raid Devices : {}", self.raid_disks).ok();
@@ -4783,6 +4855,8 @@ mod tests {
             devname: "/dev/md7",
             label,
             bitmap: None,
+            bitmap_version: 0,
+            bitmap_dirty: false,
             device_sectors: 2_097_152,
         }
     }
@@ -5945,5 +6019,83 @@ mod tests {
         assert_eq!(aligned_read(&file, 0, 4096).unwrap().len(), 1234);
         assert_eq!(aligned_read(&file, 2048, 512).unwrap().len(), 0);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// 按 bitmap_super_s 的字段布局现造一份集群位图头（候选自己只写 version 4、nodes 0，
+    /// 进不了这一档）。sync_size/chunksize 用 262144 扇区 + 64MiB，与 add_internal_bitmap
+    /// 的默认 chunk 一致，槽距以 4096 边界算刚好一页。
+    fn clustered_bitmap_head(
+        nodes: u32,
+        name: &str,
+        array_uuid: [u8; 16],
+    ) -> [u8; BITMAP_SUPER_BYTES] {
+        let mut header = [0u8; BITMAP_SUPER_BYTES];
+        header[..4].copy_from_slice(&BITMAP_MAGIC.to_le_bytes());
+        header[4..8].copy_from_slice(&BITMAP_MAJOR_CLUSTERED.to_le_bytes());
+        header[8..24].copy_from_slice(&array_uuid);
+        header[40..48].copy_from_slice(&262_144u64.to_le_bytes());
+        header[52..56].copy_from_slice(&(64 * 1024 * 1024u32).to_le_bytes());
+        header[68..72].copy_from_slice(&nodes.to_le_bytes());
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(63);
+        header[72..72 + len].copy_from_slice(&bytes[..len]);
+        header
+    }
+
+    /// super1.c:358-360 与 856-858 的 Cluster Name 门：`bms->nodes > 0` 且特征位还开着。
+    /// 名字按 C 字符串截到第一个 NUL，`%-64s` 向右补到 64 列（行尾那串空格真在 stdout 上）。
+    #[test]
+    fn cluster_bitmap_gate_and_examine_line() {
+        let mut superblock =
+            Superblock::create([1; 16], "md0".into(), 1, 0, 524160, 0, 2, 2, 2048, 2, &[]);
+        superblock.feature_map |= FEATURE_BITMAP_OFFSET;
+        // 候选自己写出来的位图：nodes 停在 0，不算集群位图。
+        superblock.bitmap_header = Some(clustered_bitmap_head(0, "", superblock.array_uuid));
+        assert_eq!(superblock.bitmap_version(), BITMAP_MAJOR_CLUSTERED);
+        assert!(superblock.cluster_bitmap().is_none());
+        // nodes > 0 才多那一行，并交出 (nodes, cluster_name) 给 detail_super1。
+        superblock.bitmap_header = Some(clustered_bitmap_head(3, "g170", superblock.array_uuid));
+        assert_eq!(superblock.cluster_bitmap(), Some((3, "g170".to_string())));
+        let text = superblock.format_examine(Path::new("/dev/loop0"), 524288);
+        assert!(
+            text.contains(&format!("   Cluster Name : {:<64}\n", "g170")),
+            "{text}"
+        );
+        // 特征位关掉（load_super1 读不到位图时就地清掉，super1.c:2378-2381）→ 这一行消失。
+        superblock.feature_map &= !FEATURE_BITMAP_OFFSET;
+        assert!(superblock.cluster_bitmap().is_none());
+    }
+
+    /// super1.c:1361-1365：--update=no-bitmap 只在位图版本是 BITMAP_MAJOR_CLUSTERED 且盘上
+    /// 不脏时才顺手把 resync_offset 推回 MaxSector。VM g168-S10：漏掉它内核会多做一次整阵
+    /// resync，第二台盘的 events 就比上游多 1。
+    #[test]
+    fn assemble_update_no_bitmap_keeps_clustered_clean_resync() {
+        let mut context = assemble_context("", "no-bitmap", None);
+        for (version, dirty, expected) in [
+            (BITMAP_MAJOR_CLUSTERED, false, MAX_SECTOR),
+            (BITMAP_MAJOR_CLUSTERED, true, 0),
+            (BITMAP_MAJOR_HI, false, 0),
+            (0, false, 0),
+        ] {
+            let mut superblock =
+                Superblock::create([1; 16], "md0".into(), 1, 0, 524160, 0, 2, 2, 2048, 2, &[]);
+            superblock.feature_map |= FEATURE_BITMAP_OFFSET;
+            superblock.resync_offset = 0;
+            context.bitmap_version = version;
+            context.bitmap_dirty = dirty;
+            superblock
+                .update_for_assemble(AssembleUpdate::NoBitmap, &context)
+                .expect("no-bitmap");
+            assert_eq!(
+                superblock.feature_map & FEATURE_BITMAP_OFFSET,
+                0,
+                "version {version} 该清特征位"
+            );
+            assert_eq!(
+                superblock.resync_offset, expected,
+                "version {version} dirty {dirty}"
+            );
+        }
     }
 }

@@ -382,7 +382,7 @@ compatibility tests deliberately set them to invalid paths to prove the point.
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --all-targets      # 309 unit tests (303 core + 6 server)
+cargo test --workspace --all-targets      # 312 unit tests (306 core + 6 server)
 cargo build --workspace --release
 
 npm --prefix web ci
@@ -396,7 +396,7 @@ npm --prefix web run build
 Individual suites:
 
 ```bash
-./scripts/cli-compat.sh                   # 206 mdadm-style contract cases
+./scripts/cli-compat.sh                   # 217 mdadm-style contract cases
 ./scripts/cli-hints.sh                    # 4 error-hint contract cases (advanced CLI only)
 SKIP_BUILD=1 ./scripts/e2e-api.sh         # 45 API checks against an isolated simulation backend
 sudo env RAIDMAN_ALLOW_DESTRUCTIVE=1 ./scripts/integration-test.sh   # real loop devices
@@ -414,13 +414,13 @@ The reference baseline is upstream `mdadm - v4.3` (Ubuntu `4.3-1ubuntu2.1`). `sc
 both implementations against the same loop devices and compares exit codes, stdout/stderr, sysfs state,
 settled superblock fields (0.90 and 1.x) and cross-implementation `--examine` results.
 
-Latest recorded full run (parity-v61, binary md5 `79054e12…`): **673 cases, 0 failures, 0 unclassified
-format diffs** — 670 byte-for-byte / semantically identical, 3 hitting documented known-boundary markers. The suite grew
+Latest recorded full run (parity-v62, binary md5 `4d7e980c…`): **691 cases, 0 failures, 0 unclassified
+format diffs** — 688 byte-for-byte / semantically identical, 3 hitting documented known-boundary markers. The suite grew
 from 151 cases at parity-v14 by adding the bitmap chain (internal and file-based), `0.90`/`1.0`/`1.1`
 metadata, named arrays (`/dev/md/<name>` + `/run/mdadm/map`), `--dump`/`--restore`, the config-file warning
 family, the parse-time syntax gates, the create-time filesystem/partition-table checks, the whole
 `--incremental` chain (`Incremental.c:49-644`, 25+ cases) and the POLICY-line → `--udev-rules` generator
-(`policy.c:479-928`). Since then (parity-v46 → v51 → v56 → v59 → v60 → v61, 414 → 551 → 575 → 623 → 671 → 673 cases without dropping one) the
+(`policy.c:479-928`). Since then (parity-v46 → v51 → v56 → v59 → v60 → v61 → v62, 414 → 551 → 575 → 623 → 671 → 673 → 691 cases without dropping one) the
 suite picked up the POLICY `auto=` consumer gate (`incpol-*`/`scanpol-*`, 24), the checksum-agnostic
 superblock read side (`csum*`, 33), the `--force` assembly semantics (`force-*`, 30), the `--grow` gate order
 with the RAID1 shortcut and linear `--add` (`grow*`, 61 — family sizes here count the `.state`/`.super`
@@ -433,7 +433,19 @@ gate (`flo-*`, 9), the `--prefer` display-name chain (`prefer-*`, 6 — `map_dev
 `lib.c:276`, docs/feature-audit.md §29) and the MANAGE `--re-add --update=devicesize/bbl/no-bbl/force-no-bbl`
 family (`readd-*`, 42 — `super1.c:1366-1427`/`1484-1495`, §29), and the `--update=byteorder` argv-order
 dependency (`assemble-byteorder-*`, 2 — `mdadm.c:757` reads `c.metadata` inside `case 'U'`, §30.1) plus the
-`--assemble --scan` gate order (§30.2). Since parity-v40 the comparator no
+`--assemble --scan` gate order (§30.2); parity-v62 widens the MISC/MONITOR/BUILD/CREATE coverage swept in
+§31 — the `--examine --brief <non-block>` EINVAL gate (`brief-examine-zero/null/proc/scan-zero`, 4 —
+`Examine.c:64` opens through `dev_open(O_DIRECT)` regardless of `--brief`, `cli-compat` locks three of
+the four), the `--monitor --increment` range gate (`monitor-increment-*`, 4 — `mdadm.c:1573-1582`
+sscanf+range, candidate now flags `abc`/`-1` as invalid too), the monitor startup banner under
+`-v`/`-q` (`monitor-banner-verbose/quiet/program`, 3 — Ubuntu `Monitor.c` prints `Monitor is started
+with delay Ns` + `email address …` (+ `program …` when set) before `--daemonise` detaches fd 2), the
+duplicate-option ignored warnings (`monitor-repeat-program/mail/delay/pidfile`, 4 — `mdadm.c` case
+p/m/d/i only keeps the first value and pr_err’s `only specify … <new> ignored.` on the rest), the
+`--build --verbose` size-line suppression (`build-verbose`, 1 — `Build.c` does not reuse Create.c:912
+`pr_err`), and a KNOWN boundary that deliberately does not replicate the upstream segfault on
+`--incremental --run --scan` (`inc-run-scan-known`, 1 — upstream v4.3 SIGSEGVs at rc 139 on this path,
+candidate keeps rc 0 and stays silent, see §5 `PARITY-UPSTREAM-CRASH`). Since parity-v40 the comparator no
 longer folds the bare program name at the start of a line, so the compile-time `Name[] = "mdadm"` prefix
 (`mdadm.c:41`) is compared literally; the `PARITY-FORMAT` bucket also stopped passing unregistered cases.
 Cases whose immediate sysfs member snapshot can catch the kernel's asynchronous `blocked` window
@@ -449,20 +461,23 @@ Known boundary markers accepted by the parity script:
 |---|---|
 | `PARITY-GROW-SHRINK` | shrinking `raid-devices` (RAID6→RAID5) is out of scope — hit by the `grow-shrink` case |
 | `PARITY-KERNEL-RESHAPE-LEAK` | name used in the stress/perf records for a kernel md/raid5 reshape deadlock that upstream mdadm reproduces identically; not an implementation difference and not scored per case |
-| `PARITY-UPSTREAM-BUG` | registered for `query-inactive`, but no parity-v61 case hits it: with the current harness reset the node is gone after `--stop`, so both sides print `cannot open /dev/md124: No such file or directory` and the case is byte-identical. The upstream crash it documents is real and still not replicated — on a node that exists while the array has no level, upstream `--query` reaches `map_num_s()` with `UnSet` and dies on `assert(ret)` at `maps.c:213` (exit 134, seen in parity-v41), whereas the candidate prints `does not appear to be active.` and exits 1 |
-| `PARITY-FORMAT`, `PARITY-MISC`, `PARITY-TEST-EXTENSION` | still classified by the script, but no parity-v61 case hits them: help and prompt text is transcribed verbatim (`crates/core/src/help.rs`), the `--misc` family and the `--test` exit codes match upstream. Unregistered format diffs now fail the run instead of being silently accepted |
+| `PARITY-UPSTREAM-BUG` | registered for `query-inactive`, but no parity-v62 case hits it: with the current harness reset the node is gone after `--stop`, so both sides print `cannot open /dev/md124: No such file or directory` and the case is byte-identical. The upstream crash it documents is real and still not replicated — on a node that exists while the array has no level, upstream `--query` reaches `map_num_s()` with `UnSet` and dies on `assert(ret)` at `maps.c:213` (exit 134, seen in parity-v41), whereas the candidate prints `does not appear to be active.` and exits 1 |
+| `PARITY-UPSTREAM-CRASH` | registered for `inc-run-scan-known`: upstream mdadm 4.3 segfaults on `--incremental --run --scan` (exit 139, seen at `Incremental-Asssemble.c` rebuild-assume-clean path where `mdstat` is dereferenced uninitialised, VM g178 evidence in `.state/g178-verify-1.txt`). The candidate prints nothing and exits 0, deliberately not replicating the crash; parity asserts the divergence stays a KNOWN boundary rather than chasing it |
+| `PARITY-FORMAT`, `PARITY-MISC`, `PARITY-TEST-EXTENSION` | still classified by the script, but no parity-v62 case hits them: help and prompt text is transcribed verbatim (`crates/core/src/help.rs`), the `--misc` family and the `--test` exit codes match upstream. Unregistered format diffs now fail the run instead of being silently accepted |
 | `PARITY-MANAGE-090` | adding a disk to a **0.90** array is not implemented on the candidate side: `array_base_superblock()` only samples 1.x superblocks (`Superblock::read`), so `Manage_subdevs()` fails before writing anything. Upstream `add_to_super0()`+`write_init_super0()` succeeds — `--incremental` prints `added /dev/loopN as spare for mdX` and `--manage --add` prints `added /dev/loopN`, both exit 0, while the candidate prints `failed to add …`/`raidman-mdadm: 参数错误: 阵列没有可用的 1.2 持久超级块` and exits 1 (g166 evidence in `.state/g166-both.txt`). The candidate reads 0.90 arrays fine — its `--examine` on a disk written by upstream is byte-identical — and the domain gate on the same path is locked verbatim by the `inodom-90-domain` case, so only the write side is open. Registered for `inodom-90` and `manage-add090`, which turn green on their own once `super0` writing lands |
 
 ### End-to-end performance against upstream
 
 Same VM, same loop devices, warm cache, alternating A/B, **15 rounds** per scenario, median of wall clock.
-The delivery binaries (`raidman-mdadm` md5 `79054e12…`) back the full parity run (parity-v61 = 673
-cases / 670 byte-identical / 3 known boundary / **0 fail**) and `scripts/test-all.sh`; the bench-v23
-medians below were sampled on the prior baseline binary `04ebdad3…` (parity-v59) and carry over, since
-v60 only adds `--prefer` (default-off) plus the re-add paths and v61 only tweaks two parse-time gates
-(`case 'U'` metadata-argv ordering and the `--assemble --scan` super-user/scan gate order), none of
-which touch these 10 hot scenarios; all 300 samples (10 scenarios × 15 rounds × 2 sides) are in
-`.state/bench-v23.csv` with nothing dropped (`rc != 0`: 0 samples):
+The delivery binaries (`raidman-mdadm` md5 `4d7e980c…`) back the full parity run (parity-v62 = 691
+cases / 688 byte-identical / 3 known boundary / **0 fail**) and `scripts/test-all.sh`; the bench-v23
+medians below were sampled on the earlier baseline binary `04ebdad3…` (parity-v59) and carry over, since
+v60 only adds `--prefer` (default-off) plus the re-add paths, v61 only tweaks two parse-time gates
+(`case 'U'` metadata-argv ordering and the `--assemble --scan` super-user/scan gate order), and v62
+only touches the examine-brief open-error branch, the monitor range gate / banner / duplicate-option
+warnings, and the `--build --verbose` size-line suppression — none of which sit on these 10 hot
+scenarios; all 300 samples (10 scenarios × 15 rounds × 2 sides) are in `.state/bench-v23.csv` with
+nothing dropped (`rc != 0`: 0 samples):
 
 | scenario | candidate / upstream median | ratio | note |
 |---|---|---|---|

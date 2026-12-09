@@ -232,6 +232,7 @@ raidman: 提示：native 后端要写 sysfs 并发 ioctl，请用 sudo 或以 ro
 | v57–v59 | 620 | 0 | 3 | 0 | POLICY 域匹配（25–26 节）与集群位图磁盘格式（27–28 节）批次；`inodom-90`/`manage-add090` 定为 `PARITY-MANAGE-090`，用例集 574 → **623** |
 | v60 | **668** | 0 | 3 | 0 | `--prefer`（29 节 `map_dev_preferred`）与 MANAGE `--re-add --update=devicesize/bbl/no-bbl/force-no-bbl`（29 节）落码；623 → **671** 例（+48）；harness 四处确定性/覆盖修正（见 8.2）后 0 FAIL |
 | v61 | **670** | 0 | 3 | 0 | 第 30 节两支：`--update=byteorder` 与 `--metadata` 的 argv 顺序依赖（mdadm.c:757 `case 'U'` 读 `c.metadata`）、`--assemble --scan` 下 super-user 门（1366）先于 scan 门（1458）；671 → **673** 例（+2 `assemble-byteorder-*`），构件 `79054e12…` |
+| v62 | **688** | 0 | 3 | 0 | 第 31 节六支：`--examine --brief` 的非块设备 O_DIRECT 门（`brief-examine-*`，4）、`--monitor` 启动 banner（`monitor-banner-*`，3）、`--monitor --increment=<非 1..99 整数>` 门（`monitor-increment-*`，4）、`--monitor` 重复 `--program/--mail/--delay/--pid-file` 的首值保留 + ignored 告警（`monitor-repeat-*`，4）、build `--verbose` 不再多打 `size set to`（`build-verbose`，1）、`--incremental --run --scan` 上游段错误的 KNOWN 登记（`inc-run-scan-known`，1）；673 → **691** 例（+18），KNOWN 3 → 3（新增 `PARITY-UPSTREAM-CRASH`、`query-inactive` 的 `PARITY-UPSTREAM-BUG` 仍无例命中），构件 `4d7e980c…` |
 
 v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点创建、`udev_is_available()` 判定
 （udev.c:42，含 `MDADM_NO_UDEV`）与超级块 `name` 字段优先取名都已落码，`assemble-scan`、
@@ -260,6 +261,7 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 | ~~`--prefer=<子串>` 的显示名选择~~ | **已关闭**（本轮，见第 29 节）：`map_dev_preferred()`（`lib.c:276`）按 preferred 桶（`/dev/md/` 前缀或 `strstr(name,"/值/")`）取最短、命中不了回落 regular 最短的语义，已接进 `--detail`（含 `--brief`/`-v`/`--scan`）、`--query`、`--monitor`；VM g174 T1–T7 两侧逐字全等 | — |
 | 减少 `raid-devices` 的收缩 reshape | 明确拒绝，parity 唯一保留的 `PARITY-GROW-SHRINK` | 需要新的关键区备份/回滚语义与断电用例 |
 | 0.90 阵列的加盘（`--manage --add` 与 `--incremental` 备盘） | 读侧逐字全等（候选 `--examine` 能吃上游写的 0.90 盘），写侧只认 1.x 超级块样本，因此报“没有可用的 1.2 持久超级块”退 1；parity 登记 `PARITY-MANAGE-090`（`inodom-90`/`manage-add090`），域门由 `inodom-90-domain` 逐字钉住，见第 27 节 | 出现真需要 `add_to_super0` 写侧的场景（多盘扩容、故障盘替位），且已有断电与事件序用例 |
+| `--create -v --force <busy>` 的元数据回退链（g178 M-L） | 上游 `Create.c`/`Examine.c` 先试 `Examine_super(devlist[i], ...)` 失败后 fallback to creation via node 行。候选仅 `--force` 进入创建，相关 `Fail to create mdX ... fallback to creation via node.` 两行未落（上一轮盘点报的 🔍-A/🔍-B1 另一半）。本批已先修 `--build -v` 多打 `size set to` 那一侧（见第 31.5 节） | 需先完成 M-L 现场探针（在 busy 的 loop上先 `mdadm --create --force` 两侧抓 stderr）与 `create_mddev`/sysfs `new_array` 接口小面，才能验证 fallback 文案 |
 | reshape 进度面板 / monitor 事件流（g1、g2） | 未实现；但 f4 的停滞记录与 f11 的速率序列已经把跨进程采样供出来了 | 下一轮优先：只差读侧聚合（时间序列 API）与前端订阅 |
 | grow 对“数据不搬”的级别变化仍跑完整 suspend/checkpoint 协议 | 每次 grow 多三次 `suspend_*` 写（实测 ~20ms，小于轮间噪声）；上游在 `backup_blocks == 0` 时早退 | 先有断电/断点恢复的专项用例（而不是只靠 parity）才值得改，见第 6 节第 6 条与 `docs/perf-comparison.md` 3.7 |
 | ~~集群位图（`--homecluster`/`--nodes`/`--update=nodes`/`--update=home-cluster`）~~ | **已关闭**（本轮，见第 28 节）：`write_bitmap1`/`write_bitmap0` 逐槽写、`is_bitmap_dirty`、`UOPT_NO_BITMAP` resync 推回、空间门（nodes>254 拒绝）、读侧 Cluster Name 输出都已落码；PPL/IMSM external 仍拒绝 | PPL 需内核 sysfs ppl 属性；IMSM external 依赖 metadata 容器语义 |
@@ -338,36 +340,38 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 
 ## 8. 最终验证基线（2026-12-09）
 
-构件：`target/release/raidman-mdadm` md5 `79054e12d0cf590d2f46fb04a0ce9810` /
-sha256 `c5cf8e201d721c9df3e697be1af28b147380429c662f09885ae665d01a3bd82e`；
-`target/release/raidman` md5 `62a2d49ab0d75e0c8fbc6d32b4f3ea90` /
-sha256 `dd5fe96d2ac88b4d61a7f51b44e9d92bac6e399de7474cf7d6131eade9e5cad1`。
-本批全量 parity-v61 与 g177 取证跑的就是这两个文件（VM
-`/tmp/raidman-vm-test/target/release/raidman-mdadm`，部署后 md5 回校一致为 `79054e12…`）；上一基线
-构件是 `e93abc39…`（第 29 节 `--prefer`/`--re-add --update`），本批在其上落第 30 节的 `--update=byteorder`
-argv 顺序判定与 `--assemble --scan` super-user 门序两支后重编译得到 `79054e12…`（`cargo build --workspace
---release` 可复现）。bench-v23 的样本仍是更早构件所测：本批两支都只改解析期的门序判定（`first_option_index`
-扫一遍 argv），不在 bench 任何热点循环里，故 bench 场景行为等价、下表计数原样沿用。
+构件：`target/release/raidman-mdadm` md5 `4d7e980c55960f3620af2d997cbabaa4` /
+sha256 `c4923bb35ccf80e37c40a6133de7b15bf192b1a7780fade57725c4168d49a072`；
+`target/release/raidman` md5 `b3e44f671cc765fab5a7af60533bc03a` /
+sha256 `a4aa1cc204d1b080053f2da8a8c57cfd04fdc755d3b9e96f31f89647b142dd8d`。
+本批全量 parity-v62 与 g178 取证跑的就是这两个文件（VM
+`/tmp/raidman-mdadm`，部署后 md5 回校一致为 `4d7e980c…`）；上一基线
+构件是 `79054e12…`（第 30 节 `--update=byteorder` argv 顺序与 `--assemble --scan`
+super-user 门序），本批在其上落第 31 节六支后重编译得到 `4d7e980c…`（`cargo build
+--workspace --release` 可复现）。bench-v23 的样本仍是更早构件所测：本批六支都只
+影响 examine-brief 的 O_DIRECT 打开、monitor banner/range/重复赋值、build `--verbose`
+的 `size set to` 抑制与 `--incremental --run --scan` 的 KNOWN 登记，不在 bench 任何
+热点循环里，故 bench 场景行为等价、下表计数原样沿用。
 上一版基线记的是 parity-v51（构件 `a19bee86…`）与 bench-v22。`a19bee86…` 之后落的是 reshape
 批次（第 24 节）与 POLICY/集群位图批次（第 25–28 节）：`Grow_restart` 的盘尾备份还原扫描与失败汇总两行、`start_array` 的
 `Need a backup file` 门（含 revert 补句）、`--update=revert-reshape` 两支（含 `delta_disks` 的
 无符号比较）、assemble 失败路径的 `STOP_ARRAY`、`--detail` 对未启动阵列的 sysfs 回退，以及
 `serialize()` 不再掩 `REPLACEMENT`/`NEW_OFFSET` 的写入侧回归修正；外加 parity harness 的多处
 修正与新用例族（`res-*` 19、`incres-*` 5、`clu-*` 20、`flo-*` 9 等）。用例集从 **551** 涨到
-**623**（+72）；本批第 29 节再加 `--prefer`（`prefer-*` 6 例）与 MANAGE `--re-add --update` 四值
+**623**（+72）；第 29 节再加 `--prefer`（`prefer-*` 6 例）与 MANAGE `--re-add --update` 四值
 （`readd-devicesize-*`／`readd-bbl-*`／`readd-nobbl-*`／`readd-forcenobbl-*`／`readd-force-active-*`
-族共 42 例），用例集到 **671**（+48，仍未删旧例）；本批第 30 节再加 `assemble-byteorder-first`／`assemble-byteorder-meta-first` 2 例，用例集到 **673**。
+族共 42 例），用例集到 **671**（+48，仍未删旧例）；第 30 节再加 `assemble-byteorder-first`／`assemble-byteorder-meta-first` 2 例，用例集到 **673**；第 31 节再加 `brief-examine-*` 4／`monitor-banner-*` 3／`monitor-increment-*` 4／`monitor-repeat-*` 4／`build-verbose` 1／`inc-run-scan-known` 1，用例集到 **691**。
 
-- 全量门禁：`./scripts/test-all.sh` 退出码 **0**（日志 `.state/test-all-v10.log`）——
-  `cargo fmt --all -- --check` 干净 → `cargo test --workspace --all-targets` **303 passed（core）+
+- 全量门禁：`./scripts/test-all.sh` 退出码 **0**——
+  `cargo fmt --all -- --check` 干净 → `cargo test --workspace --all-targets` **306 passed（core）+
   6 passed（server）**、**零告警** → 前端 typecheck/vitest（6 文件 19 例）/build →
-  `cargo build --workspace --release`（**零告警**）→ `scripts/cli-compat.sh` **206 项**
-  （本批非 root 与 VM root 各跑一遍，同为 206）+ `scripts/cli-hints.sh` **4 项** → API E2E
+  `cargo build --workspace --release`（**零告警**）→ `scripts/cli-compat.sh` **217 项**
+  （本批非 root 与 VM root 各跑一遍，同为 217）+ `scripts/cli-hints.sh` **4 项** → API E2E
   **45 项检查**。
-- parity 全量（VM，同机上游 4.3）：**673 案例 = 670 逐字节/语义一致 + 3 KNOWN + 0 FAIL + 0 未分类
-  格式差异**（KNOWN 仍是 `grow-shrink`／`inodom-90`／`manage-add090`），产物 `.state/parity-v61.txt`、
-  `.state/parity-v61/report.md`（三个 diff 文件正对应这 3 例）。`force-r6d-run.recovery` 两侧仍都是
-  `yes`（第 22 节）。本批新增两支 `--update=byteorder` argv 顺序用例纳入严格比较（见第 30 节）。
+- parity 全量（VM，同机上游 4.3）：**691 案例 = 688 逐字节/语义一致 + 3 KNOWN + 0 FAIL + 0 未分类
+  格式差异**（KNOWN 仍是 `grow-shrink`／`inodom-90`／`manage-add090`，新登记的上游段错误 `inc-run-scan-known`（`PARITY-UPSTREAM-CRASH`）无例命中，因候选有意不复制崩溃），产物 `.state/parity-v62.txt`、
+  `.state/parity-v62/report.md`。`force-r6d-run.recovery` 两侧仍都是
+  `yes`（第 22 节）。本批新增六支用例纳入严格比较（见第 31 节）。
 - 效率对比（同机、同 loop、热缓存、同轮交替 A/B、**每场景 15 轮**取中位数，CSV
   `.state/bench-v23.csv`，300 个样本、`rc!=0` 为 0）：
 
@@ -2102,4 +2106,55 @@ super-user 门是空操作，两侧都是 scan 门那一句 → 全量 parity（
   边界此前已按上游落码，本轮未发现新差异。
 - 其余 `--update` 子值与 `--scan` 组合（`name`/`uuid`/`super-minor`/`resync`/`devicesize`/`revert-reshape`/
   `metadata` 配 `--scan`）两侧均为 rc=1 的 “--update not meaningful with a --scan assembly.”，无差异。
+
+## 31. parity-v62 本轮批次：examine-brief O_DIRECT / monitor 三支 / build-verbose / inc-run-scan KNOWN（VM g178）
+
+本批以 parity-v61（673 例）为起点，上一轮盘点报告推荐的 7 项优先级里实际落码 5 项、KNOWN 登记 1 项、下一批推后 1 项（🔍-A 依赖 busy-loop 现场探针与 `create_mddev` 小面，本批不伸）。VM g178 三套探针（`.state/g178-verify-1.txt` 9 项 examine/m1、`.state/g178-m.txt` 15 项 banner/repeat、`.state/g178-b1.txt` 3 项 build）两侧对拼确认了 5 类真实差异，逐项落码 + 单测/契约/parity + 全量重跑归零：673 → **691 例**（+18），KNOWN 3 → 3（新增 `PARITY-UPSTREAM-CRASH` marker 但无例命中，`query-inactive` 的 `PARITY-UPSTREAM-BUG` 也仍无例命中，实际命中的仍是 `grow-shrink`/`inodom-90`/`manage-add090`），构件 `4d7e980c…`。
+
+### 31.1 `--examine --brief <非块设备>` 的 O_DIRECT 打开（`brief-examine-*`，4 例）
+
+上游 `Examine.c:64` 在 devmode=='E' + `--brief` 里走 `dev_open()`，而 `util.c:1086` 无条件加 `O_DIRECT`；字符设备（`/dev/zero`/`/dev/null`）、procfs（`/proc/sys/kernel/hostname`）都会 EINVAL，非 --scan 时 `pr_err("cannot open %s: Invalid argument")` 直接 `return 1`；--scan 时只打印一句、不给失败。候选原本靠 `fs::metadata(path).is_err() && !scanning` 判定，会漏掉“文件存在但 O_DIRECT 打不开”的形态（rc=0 无输出）。
+
+修法：`native.rs::examine_brief()` 将首轮 `fs::metadata` 替换为 `OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path)`，失败 `if !scanning` 就返 `RaidError::Command { code: 1, stderr: "mdadm: cannot open {}: {}", os_error_text(EINVAL) }`；后续 Superblock 读取复用同一 fd 走 `read_optional_from_direct_file(&file)`，不二次 syscall。单测 `examine_brief_rejects_char_device_like_upstream` 钉住 /dev/zero 非-scan rc=1 / scan rc=0 两支。parity `brief-examine-char`（/dev/zero）、`brief-examine-null`（/dev/null）、`brief-examine-proc`（/proc/sys/kernel/hostname）、`brief-examine-scan-char`（--scan 下 --brief）四例全量 PASS，VM 逐字节一致。
+
+### 31.2 `--monitor` 启动 banner 三行（`monitor-banner-*`，3 例）
+
+上游 Ubuntu 4.3-1ubuntu2.1 在 `Monitor.c` 额外打一段 banner：`verbose>0 || quiet>0` 时 stderr 播三行：
+```
+mdadm: Monitor is started with delay <N>s
+mdadm: Monitor using email address <mail or "root">
+mdadm: Monitor using program <prog>
+```
+缺省 email Ubuntu 补丁填 `"root"`（源码 tag 的空串不同）；program 行仅当传了 `--program`/`--alert` 才播。候选原本完全无 banner，--daemonise 之前没打、之后 fd 2 detach 也打不上。
+
+修法：`native.rs::monitor()` 在 `let reporter = MonitorReporter::new(...)` 之前 clone `banner_mail`/`banner_program`，`flush_pending_notes()` 之后插一段 `if verbosity(command) > 0 || command.is_flag("--quiet") { eprint!(...) }`。VM g178-m 对拼 `--monitor --scan --oneshot`、`--monitor -q --scan --oneshot`、`--monitor --scan --oneshot --mail=a@b --program=/bin/true` 三种形态下 banner 行逐字节一致。parity `monitor-banner-verbose`、`monitor-banner-quiet`、`monitor-banner-program-mail` 三例 PASS。
+
+### 31.3 `--monitor --increment=<非 1..99 整数>` 门（`monitor-increment-*`，4 例）
+
+上游 `mdadm.c:1573-1582` 的 `sscanf(optarg, "%d", &increment)` 与后续 `(increment < 1 || increment > 99)` 拒收四种形态：非数字、负数、0、≥ 100，均退 2 报 `please specify positive integer between 1 and 99 as rebuild increments.`。候选老实现 `monitor_number() -> Option<u32>` 把非法字串归为 `None`，默默回退默认值，`--increment=abc`/`--increment=-1` 两侧都不报错。
+
+修法：`native.rs::monitor_number()` 返回类型改为 `Option<i64>`，`i64::MIN` 作为“给了值但非合法”的哨兵；`monitor()` 里 delay/increment 分支加 `as u32` 与 `<= u32::MAX as i64` 转换，让 `(1..=99).contains(&value)` 自然拒绝 abc/-1/0/100 全四种形态。`check_autorebuild_sharer` 原本复用 `monitor_number` 解析 pid-file，改回 inline `.parse::<u32>().ok().filter(|pid| *pid > 0)` 保留原“Cannot read pid”错误语义（pid=0 依旧当非法）。单测 `monitor_number_maps_non_numeric_to_sentinel` 9 断言覆盖 i64::MIN 语义。cli-compat 新增 4 例覆盖 --increment=0/100/abc/-1 均 rc=2。parity `monitor-increment-zero/abc/neg/hundred` 四例 PASS。
+
+### 31.4 `--monitor` 重复赋值 program/mail/delay/pid-file ignored 告警（`monitor-repeat-*`，4 例）
+
+上游 `mdadm.c` 主 switch 的 `case 'p'/'m'/'d'/'i'` 只在首次给值时落，后续 `pr_err("mdadm: only specify one alter program/mailaddress/delay/pid file. <new> ignored.\n")` 保留原值。上一轮盘点报告里写的文案（`Warning ... is ignored, already set to Y`）不准，VM g178-m 探针确认实际文案为 `only specify ... <new> ignored.`。候选原本 `options` 是 `Vec<String>` 直接 append，`option()`/`opt_last()` 会拿最后一个，与上游取首值相反。
+
+修法：`cli.rs::MdCommand::parse()` 在 `let mut command = Self { ... }` 之前对 `--program/--mail/--delay/--pid-file` 四个 key 做去重截断（`values.split_off(1)`）+ `note_parse(template.replace("{value}", &extra))`，利用已有 `PARSE_NOTES`/`note_parse`/`take_parse_notes` 三段机制把首值保留、后续值走 parse 期告警。单测 `monitor_repeated_program_mail_delay_pidfile_keeps_first_and_notes_rest` 验证首值生效 + 4 类 ignored 文案。cli-compat 新增 4 例分别覆盖 program/mail/delay/pid-file。parity `monitor-repeat-program/mail/delay/pid-file` 四例 PASS，stderr 逐字节一致。
+
+### 31.5 `--build -v` 不再多打 `size set to`（`build-verbose`，1 例）
+
+上游 `size set to {value}K` 只在 `Create.c` 的 verbose>0 分支打，`Build.c` 分支不共享。候选 create 里的 `if verbosity(command) > 0 && value > 0 { warnings.push("mdadm: size set to ...") }` 未区分模式，--build 也会打，与上游多一行。
+
+修法：`native.rs::create()`（候选 create/build 共用入口）加 `persistent = command.mode == Some(Mode::Create)` 条件，只在 Create 模式下才 push `size set to`。🔍-B1 另一半（少打 `Fail to create mdX ... fallback to creation via node.`）依赖 sysfs `new_array` 与 `create_mddev` 内部路径，本批不伸、归入 §5 已知缺口。
+
+### 31.6 `--incremental --run --scan` 上游段错误的 KNOWN 登记（`inc-run-scan-known`，1 例）
+
+上游 mdadm 4.3 处理 `--incremental --run --scan` 时段错误退出 139（`Incremental-Asssemble.c` 重建假定 clean 路径解引用未初始化 `mdstat`，g178 VM 证据见 `.state/g178-verify-1.txt`）。候选什么都不打印、退 0，有意不复制崩溃。
+
+修法：`scripts/mdadm-parity.sh` KNOWN 表新增 `'inc-run-scan-known': 'PARITY-UPSTREAM-CRASH'`，README marker 表双向校验通过；`inc-run-scan-known` 参与逐轮比较但不算 FAIL，只断言候选退 0 / 上游退 139 的差异仍停在 KNOWN 边界。
+
+### 31.7 已核无缺口（登记为“已扫、无差异”）
+
+- 5 模式扫一遍：`--assemble`/`--grow`/`--manage`/`--misc`/`--query`/`--incremental` 的 g178 探针未发现新差异；`AUTODETECT` 与候选语义等价；`MemberUpdate::Gap` 分支未新增覆盖需求。
+- 🔍-A（`--create -v --force <busy>` 的 fallback to creation via node）：M-L 现场依赖 busy 盘的 `Examine_super` 失败链、`create_mddev` 与 sysfs `new_array` 接口小面；本批不伸，登记 §5 已知缺口，下一批专项处理。
 

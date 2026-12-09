@@ -1709,6 +1709,9 @@ run_suite() {
   capture inc-scan-norun "" --incremental --scan
   capture inc-scan-fail "" --incremental --scan --run --fail
   capture inc-scan-dev "" --incremental --scan --run "${loops[0]}"
+  # 上游 mdadm 4.3 在 Incremental.c 的 --run --scan 分支持续因 mdstat 未初始化而
+  # SIGSEGV（rc=139），候选保持 rc=0 静默不跟随；登记为 PARITY-UPSTREAM-CRASH。
+  capture inc-run-scan-known "" --incremental --run --scan
   # Incremental.c:118 must_be_container()（util.c:1416-1431）：size=0 的 md 空壳算
   # 容器，但不是可识别的容器 → Incremental.c:143，无 verbose 门。
   ensure_md_shell /dev/md127
@@ -3506,6 +3509,9 @@ known = {
     # 真值由 VM g69 逐条钉住，不再列入已知边界。
     'query-inactive': 'PARITY-UPSTREAM-BUG',
     'grow-shrink': 'PARITY-GROW-SHRINK',
+    # 上游 mdadm 4.3 --incremental --run --scan 在 Incremental.c 的 rebuild-assume-clean
+    # 分支上因 NULL 解引用 SIGSEGV（rc=139），候选保持 rc=0 静默不跟随崩溃。
+    'inc-run-scan-known': 'PARITY-UPSTREAM-CRASH',
     # 0.90 阵列的加盘：manage 侧的超级块采样只认 1.x，见 README 的 PARITY-MANAGE-090。
     'inodom-90': 'PARITY-MANAGE-090',
     'manage-add090': 'PARITY-MANAGE-090',

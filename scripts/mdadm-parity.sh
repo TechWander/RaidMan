@@ -101,6 +101,8 @@ remove_mappings() {
 
 cleanup() {
   set +e
+  # flo-* 族会冻住 udev 执行队列；中途失败也必须恢复，否则后面所有族都等不到事件。
+  udevadm control --start-exec-queue >/dev/null 2>&1 || true
   for path in /sys/block/md*; do
     [[ -e "$path/md" ]] || continue
     # 收尾也只能停 harness 自己造的阵列，不能碰到宿主的 raid 根。
@@ -119,6 +121,7 @@ cleanup() {
   for loop in "${loops[@]}"; do
     losetup "$loop" >/dev/null 2>&1 && losetup -d "$loop"
   done
+  [[ -n "${SMALL_LOOP:-}" ]] && { losetup "$SMALL_LOOP" >/dev/null 2>&1 && losetup -d "$SMALL_LOOP"; }
   rm -rf "$tmp"
 }
 trap cleanup EXIT INT TERM
@@ -130,6 +133,13 @@ for index in 1 2 3 4 5 6 7 8; do
   loop="$(losetup --find --show --partscan "$image")"
   loops+=("$loop")
 done
+
+# array_try_spare 的尺寸门（Incremental.c:950-960）要一块比阵列 component_size 小的裸盘，
+# 8 个 256 MiB 的同规格盘造不出这个差，单独挂一个 24 MiB 的。不进 loops[]：
+# reset_fs_members 那类用例拿 loops[] 往 seek=255M 写，小盘上会越界。
+log "创建 1 个 24 MiB loop 设备（尺寸门专用）"
+truncate -s 24M "$tmp/small.img"
+SMALL_LOOP="$(losetup --find --show "$tmp/small.img")"
 
 # /run/mdadm/backup_file-<devnm> 是上游与候选共享的 reshape 备份登记软链，由后台
 # monitor 异步删除；每组 grow 前先归零，否则两侧看到的先决条件不同（一侧 EEXIST）。
@@ -556,6 +566,9 @@ for device in devices:
                 'write_behind': int.from_bytes(bm[60:64], 'little'),
                 'sectors_reserved': int.from_bytes(bm[64:68], 'little'),
                 'nodes': int.from_bytes(bm[68:72], 'little'),
+                # bitmap.h:147 里 cluster_name 紧跟 nodes，占 64 字节（super1.c:2696-2701
+                # 的 NameUpdate 就是写这一格），--update=home-cluster 的唯一可见落点。
+                'cluster_name': bm[72:136].split(b'\0', 1)[0].decode('utf-8', 'replace'),
                 'bits': (sync_size * 512 + chunksize - 1) // chunksize if chunksize else 0,
             }
     rows.append({
@@ -577,6 +590,9 @@ for device in devices:
         'new_layout': int.from_bytes(raw[116:120], 'little'),
         'new_chunk': int.from_bytes(raw[120:124], 'little'),
         'new_offset': int.from_bytes(raw[124:128], 'little', signed=True),
+        # resync_offset@208（events@200 与 checksum@216 之间）：super1.c:1361-1365 的
+        # UOPT_NO_BITMAP 只在位图是 clustered 且不脏时把它推回 MaxSector。
+        'resync_offset': int.from_bytes(raw[208:216], 'little'),
         'bitmap_offset': bitmap_offset,
         'bitmap': bitmap,
         'data_offset': int.from_bytes(raw[128:136], 'little'),
@@ -585,6 +601,11 @@ for device in devices:
         'dev_number': int.from_bytes(raw[160:164], 'little'),
         'device_uuid': raw[168:184].hex(),
         'devflags': raw[184],
+        # super1.c:92-94 坏块日志三兄弟（相对 1.x 超级块首字节）：--re-add/--assemble
+        # --update=bbl/no-bbl/force-no-bbl 的唯一落点，N3 parity 靠这三项判定。
+        'bblog_shift': raw[185],
+        'bblog_size': int.from_bytes(raw[186:188], 'little'),
+        'bblog_offset': int.from_bytes(raw[188:192], 'little', signed=True),
         'events': int.from_bytes(raw[200:208], 'little'),
         'max_dev': max_dev,
         'roles': [int.from_bytes(raw[256 + index * 2:258 + index * 2], 'little')
@@ -606,6 +627,56 @@ cross_examine() {
   local status=$?
   set -e
   printf '%s\n' "$status" >"$CURRENT_DIR/$case_name.cross.status"
+}
+
+# 把盘上 1.x 超级块的 data_size@136 直接改写。两侧在同一块 fresh 盘上重跑同一脚本，
+# 起点一致；不重算 checksum，上游 load_super1（super1.c:2315-2337）不校 checksum，
+# --re-add 能正常进 attempt_re_add。
+set_super_data_size() {
+  local device="$1" bytes="$2"
+  python3 - "$device" "$bytes" <<'PY'
+import os, sys, struct, mmap
+path, value = sys.argv[1], int(sys.argv[2])
+# O_DIRECT 要求用户态缓冲区按块对齐；os.pread 返回的是 malloc 出来的非对齐 bytes，
+# 直接喂给 pread/pwrite 会 EINVAL。改用与 save_super 同一份页对齐的匿名 mmap 作载体。
+fd = os.open(path, os.O_RDWR | os.O_DIRECT)
+try:
+    buf = mmap.mmap(-1, 4096)
+    try:
+        os.preadv(fd, [buf], 8 * 512)
+        struct.pack_into('<Q', buf, 136, value)
+        os.pwritev(fd, [buf], 8 * 512)
+    finally:
+        buf.close()
+finally:
+    os.close(fd)
+PY
+}
+
+# 把盘上 1.x 超级块（1.2，盘上偏移 4096）的 feature_map@8 与坏块日志三字段
+# bblog_shift@185/bblog_size@186/bblog_offset@188 直接改写，模拟一个 “active bbl” 盘。
+# 不重算 checksum：上游 re-add 的 load_super1（super1.c:2315-2337）不校 csum，候选同一。
+set_super_bblog() {
+  local device="$1" feat="$2" shift="$3" size="$4" offset="$5"
+  python3 - "$device" "$feat" "$shift" "$size" "$offset" <<'PY'
+import os, sys, struct, mmap
+path, feat, shift, size, offset = sys.argv[1:6]
+# 同 set_super_data_size：O_DIRECT 的读写缓冲区必须页对齐，用匿名 mmap 承载。
+fd = os.open(path, os.O_RDWR | os.O_DIRECT)
+try:
+    buf = mmap.mmap(-1, 4096)
+    try:
+        os.preadv(fd, [buf], 8 * 512)
+        struct.pack_into('<I', buf, 8, int(feat, 0))
+        buf[185] = int(shift)
+        struct.pack_into('<H', buf, 186, int(size))
+        struct.pack_into('<i', buf, 188, int(offset))
+        os.pwritev(fd, [buf], 8 * 512)
+    finally:
+        buf.close()
+finally:
+    os.close(fd)
+PY
 }
 
 capture() {
@@ -904,6 +975,203 @@ reshape_setup() { # reshape_setup <raid> <delta> <extra_feature> <new_layout> <n
 reshape_teardown() {
   "$MDADM_BIN" --stop "$ARRAY" >/dev/null 2>&1 || true
   reset_members
+}
+
+# ---------- cluster-md 位图现场（--nodes / --home-cluster，VM g168/g170–g172 两侧真值）----------
+# Assemble.c:694-699 把 --update=home-cluster / --update=nodes 直接交给 write_bitmap 而跳过
+# update_super1：1.2 上每个节点槽各自一份 bitmap_super（super1.c:2776-2815），0.90 的
+# write_bitmap0 连 update 取值都不看（super0.c:1219-1266）。bitmap_super 不在超级块校验和
+# 的覆盖范围内（calc_sb_1_csum 只加 256+max_dev*2 字节，而 bms 落在 MAX_SB_SIZE=4096 之后），
+# 所以 craft 完不必重算 csum。
+clu_offset() { # clu_offset <dev> <metadata>：位图超级块的字节偏移
+  python3 - "$1" "$2" <<'PY'
+import fcntl
+import os
+import struct
+import sys
+
+path, meta = sys.argv[1], sys.argv[2]
+handle = os.open(path, os.O_RDONLY)
+try:
+    if meta == '0.90':
+        # super0.c:1198 locate_bitmap0：尾部保留区（MD_RESERVED_SECTORS=128 扇区）起点再
+        # +4096。块设备的 fstat().st_size 恒为 0，容量只能问内核 ioctl(BLKGETSIZE64)。
+        size = struct.unpack('<Q', fcntl.ioctl(handle, 0x80081272, b'\0' * 8))[0]
+        print((((size // 512) & ~127) - 128) * 512 + 4096)
+    else:
+        base = 0 if meta in ('1.0', '1.1') else 8 * 512
+        raw = os.pread(handle, 4096, base)
+        assert int.from_bytes(raw[0:4], 'little') == 0xA92B4EFC, \
+            f"{path}@{base} 没有 1.x 超级块魔数，上一轮现场没清干净"
+        super_offset = int.from_bytes(raw[144:152], 'little')
+        bitmap_offset = int.from_bytes(raw[96:100], 'little', signed=True)
+        # super1.c:2669 locate_bitmap1：偏移按 (super_offset + bitmap_offset) 扇区算。
+        print((super_offset + bitmap_offset) * 512)
+finally:
+    os.close(handle)
+PY
+}
+
+# 把 0 号节点槽的 bitmap_super 改成 clustered 形状，按 calc_bitmap_size 槽距把同一份头
+# 复制到 nodes 个槽，数据区按调用方给的字节填（0=干净、255=脏），并清掉 nodes 之后到
+# data_offset 的残留（上一轮多写的槽）。不碰超级块校验和——bms 不在 csum 覆盖范围内。
+clu_craft() { # clu_craft <dev> <metadata> <nodes> <name> <version> [area_byte]
+  local offset
+  offset="$(clu_offset "$1" "$2")" || return 1
+  python3 - "$1" "$2" "$offset" "$3" "$4" "$5" "${6:-0}" <<'PY'
+import struct, sys
+path, meta, off = sys.argv[1], sys.argv[2], int(sys.argv[3])
+nodes, name, ver, area = int(sys.argv[4]), sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
+with open(path, 'rb+', buffering=0) as fh:
+    base = 0 if meta in ('1.0', '1.1') else 8 * 512
+    fh.seek(base)
+    sup = fh.read(4096)
+    data_end = int.from_bytes(sup[128:136], 'little') * 512
+    fh.seek(off)
+    head = bytearray(fh.read(256))
+    struct.pack_into('<I', head, 68, nodes)
+    raw = name.encode()
+    head[72:136] = bytearray(64)
+    head[72:72 + len(raw)] = raw
+    struct.pack_into('<I', head, 4, ver)
+    sync = struct.unpack_from('<Q', head, 40)[0]
+    chunk = struct.unpack_from('<I', head, 52)[0]
+    bits = (sync * 512 + chunk - 1) // chunk if chunk else 0
+    stride = ((bits + 7) // 8 + 256 + 4095) // 4096 * 4096
+    for i in range(nodes):
+        page = bytearray([area]) * stride
+        page[:256] = head
+        fh.seek(off + stride * i)
+        fh.write(bytes(page))
+    if data_end > off + stride * nodes:
+        fh.seek(off + stride * nodes)
+        fh.write(bytes(data_end - (off + stride * nodes)))
+PY
+}
+
+# 改 1.2 超级块的 resync_offset@208 并重算校验和，让 UOPT_NO_BITMAP 的 MaxSector
+# 推回可被观测到（--assume-clean 建出来的阵列 resync 先天就是 MaxSector）。
+clu_resync() { # clu_resync <dev> <metadata> <value>
+  python3 - "$1" "$2" "$3" <<'PY'
+import os, sys
+path, meta, value = sys.argv[1], sys.argv[2], int(sys.argv[3])
+base = 0 if meta in ('1.0', '1.1') else 8 * 512
+with open(path, 'r+b', buffering=0) as fh:
+    fh.seek(base)
+    raw = bytearray(fh.read(4096))
+    assert int.from_bytes(raw[0:4], 'little') == 0xA92B4EFC, f'{path}@{base} 没有 1.x 魔数'
+    raw[208:216] = value.to_bytes(8, 'little')
+    raw[216:220] = b'\0' * 4
+    max_dev = int.from_bytes(raw[220:224], 'little')
+    length = 256 + max_dev * 2
+    total = 0
+    for pos in range(0, length - 3, 4):
+        word = 0 if pos == 216 else int.from_bytes(raw[pos:pos + 4], 'little')
+        total += word
+    if (length - 4) % 4 == 2:
+        total += int.from_bytes(raw[length - 2:length], 'little')
+    raw[216:220] = (((total & 0xFFFFFFFF) + (total >> 32)) & 0xFFFFFFFF).to_bytes(4, 'little')
+    fh.seek(base)
+    fh.write(bytes(raw))
+    os.fsync(fh.fileno())
+PY
+}
+
+# 逐节点槽拍 bitmap_super 头。槽距取 locate_bitmap1 的那一步（0 号槽的 sync_size/chunksize
+# 按 4096 边界上取整，super1.c:2672-2676），uuid/events/events_cleared 与脏位数都由内核
+# 异步回写，不进判定；能进判定的只有 --update= 改过的那几格和“第 i 槽有没有被重写”。
+clu_snap() { # clu_snap <case> <metadata> <slots> <dev...>
+  local case_name="$1" metadata="$2" slots="$3"
+  shift 3
+  python3 - "$CURRENT_DIR/$case_name.bms" "$metadata" "$slots" "$@" <<'PY'
+import fcntl
+import json
+import mmap
+import os
+import struct
+import sys
+
+output, meta, want = sys.argv[1], sys.argv[2], int(sys.argv[3])
+devices = sys.argv[4:]
+rows = []
+for device in devices:
+    try:
+        handle = os.open(device, os.O_RDONLY | os.O_DIRECT)
+    except OSError:
+        continue
+    buffer = mmap.mmap(-1, 4096)
+    try:
+        # O_DIRECT 要求偏移、长度与用户态缓冲区三者都对齐，所以一律拿 mmap 页做 preadv。
+        def read(at):
+            try:
+                length = os.preadv(handle, [buffer], at)
+            except OSError:
+                return b''
+            return buffer[:length]
+
+        if meta == '0.90':
+            size = struct.unpack('<Q', fcntl.ioctl(handle, 0x80081272, b'\0' * 8))[0]
+            offset = (((size // 512) & ~127) - 128) * 512 + 4096
+        else:
+            block = 0 if meta in ('1.0', '1.1') else 8 * 512
+            raw = read(block)
+            if int.from_bytes(raw[0:4], 'little') != 0xA92B4EFC:
+                continue
+            offset = (int.from_bytes(raw[144:152], 'little') +
+                      int.from_bytes(raw[96:100], 'little', signed=True)) * 512
+        head = read(offset)
+        if len(head) < 72:
+            continue
+        sync_size = int.from_bytes(head[40:48], 'little')
+        chunksize = int.from_bytes(head[52:56], 'little')
+        bits = (sync_size * 512 + chunksize - 1) // chunksize if chunksize else 0
+        stride = ((bits + 7) // 8 + 256 + 4095) // 4096 * 4096
+        for slot in range(want):
+            record = read(offset + stride * slot)
+            if len(record) < 72:
+                continue
+            rows.append({
+                'device': device.rsplit('/', 1)[-1],
+                'slot': slot,
+                'stride': stride,
+                'magic': hex(int.from_bytes(record[0:4], 'little')),
+                'version': int.from_bytes(record[4:8], 'little'),
+                'sync_size': int.from_bytes(record[40:48], 'little'),
+                'state': int.from_bytes(record[48:52], 'little'),
+                'chunksize': int.from_bytes(record[52:56], 'little'),
+                'daemon_sleep': int.from_bytes(record[56:60], 'little'),
+                'write_behind': int.from_bytes(record[60:64], 'little'),
+                'sectors_reserved': int.from_bytes(record[64:68], 'little'),
+                'nodes': int.from_bytes(record[68:72], 'little'),
+                'cluster_name': record[72:136].split(b'\0', 1)[0].decode('utf-8', 'replace'),
+            })
+    finally:
+        buffer.close()
+        os.close(handle)
+rows.sort(key=lambda row: (row['device'], row['slot']))
+with open(output, 'w', encoding='utf-8') as stream:
+    json.dump(rows, stream, ensure_ascii=False, indent=2, sort_keys=True)
+    stream.write('\n')
+PY
+}
+
+# 造一份集群位图现场：一律由上游建阵（两侧起点逐字节相同）、clu_craft 覆写 bms，然后停阵。
+# 空壳照 inc_setup 的做法先钉住，assemble 的落点才不取决于上一轮剩了什么。
+clu_setup() { # clu_setup <metadata> <bitmap> <nodes> <name> <version> [area_byte]
+  local metadata="$1" bitmap="$2" nodes="$3" name="$4" version="$5" area="${6:-0}" dev
+  reset_members
+  "$MDADM_BIN" --create "$ARRAY" --level raid1 --raid-devices 2 --metadata "$metadata" \
+    --size 64M --assume-clean --bitmap="$bitmap" --run "${loops[@]:0:2}" \
+    >"$CURRENT_DIR/clu-setup.log" 2>&1 || true
+  wait_idle "$ARRAY"
+  "$MDADM_BIN" --stop "$ARRAY" >/dev/null 2>&1 || true
+  clear_extra_shells
+  reset_map
+  ensure_md_shell "$ARRAY"
+  [[ "$nodes" == "-" ]] && return 0
+  for dev in "${loops[@]:0:2}"; do
+    clu_craft "$dev" "$metadata" "$nodes" "$name" "$version" "$area"
+  done
 }
 
 run_suite() {
@@ -1544,8 +1812,283 @@ run_suite() {
   inc_setup raid1 2 0.90
   capture_inc incpol-scope-90 "$ARRAY" --incremental -v -c "$SUITE_TMP/incpol-90.conf" "${loops[0]}"
   reset_members
+  
+  # ---------- Incremental.c:1234/836 domain= 门族 (incdom-*) ----------
+  # array_try_spare 需要目标阵列 **正在运行** 且 map 里有行；而 inc_setup 建完就停，
+  # 所以这一族单独走 inodom_run：建→fail→remove→保持降级运行，建完即拆。
+  # by-path 符号链接令 POLICY path= 匹配到阵列成员（阵列域集来自 devid_policy(L0)），
+  # 也匹配到备用盘候选（备用盘域集来自 disk_policy(L2)）。
+  # g153/g154 实测文案族：added…as spare / not bare / repair(静默) / 无 path 规则(静默) /
+  # 无 by-path 链接(静默) / compatible domain。
+  inodom_run() { # inodom_run <metadata>：建降级运行阵列，符号链接就绪，L2 保持 bare
+    reset_members
+    # 尾 4KiB 归零：0.90 超级块在尾，wipefs 只清 magic 不清整个 4KiB，is_bare 可能误判
+    local tail=$(( 256 * 1024 * 2 - 8 ))  # 256 MiB 在 sectors - 8
+    for loop in "${loops[0]}" "${loops[1]}" "${loops[2]}"; do
+      dd if=/dev/zero of="$loop" bs=512 count=8 seek="$tail" conv=notrunc status=none
+    done
+    "$MDADM_BIN" --create "$ARRAY" --level raid1 --raid-devices 2 \
+      --metadata "$1" --size 64M --assume-clean --run \
+      "${loops[0]}" "${loops[1]}" >"$CURRENT_DIR/inodom-setup.log" 2>&1 || true
+    wait_idle "$ARRAY"
+    "$MDADM_BIN" --manage "$ARRAY" --fail "${loops[1]}" \
+      >>"$CURRENT_DIR/inodom-setup.log" 2>&1 || true
+    "$MDADM_BIN" --manage "$ARRAY" --remove "${loops[1]}" \
+      >>"$CURRENT_DIR/inodom-setup.log" 2>&1 || true
+    wait_idle "$ARRAY"
+    ln -sf "${loops[0]}" /dev/disk/by-path/inodom-mem-0 2>/dev/null
+    ln -sf "${loops[2]}" /dev/disk/by-path/inodom-bare-0 2>/dev/null
+    sync
+  }
+  inodom_teardown() {
+    "$MDADM_BIN" --stop "$ARRAY" >/dev/null 2>&1 || true
+    rm -f /dev/disk/by-path/inodom-mem-0 /dev/disk/by-path/inodom-bare-0 \
+      /dev/disk/by-path/inodom-small-0
+    reset_map
+  }
+  
+  # 域匹配 + bare → 应成功加 spare，文案 "added ... as spare for ..."
+  inodom_run 1.2
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY path=inodom-bare* action=spare domain=A\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" >"$SUITE_TMP/inodom-match.conf"
+  capture_inc inodom-match "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-match.conf" "${loops[2]}"
+  inodom_teardown
+  
+  # 域不符（备盘 domain=B，阵列成员 domain=A）→ "not in a compatible domain"
+  inodom_run 1.2
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY path=inodom-bare* action=spare domain=B\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" >"$SUITE_TMP/inodom-mis.conf"
+  capture_inc inodom-mismatch "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-mis.conf" "${loops[2]}"
+  inodom_teardown
+  
+  # 备盘首 4K 有数据 → 不 bare，无 cookie → "is not bare, so not considering as a spare"
+  inodom_run 1.2
+  printf 'DATA' | dd of="${loops[2]}" bs=1 count=4 conv=notrunc status=none
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY path=inodom-bare* action=spare domain=A\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" >"$SUITE_TMP/inodom-nb.conf"
+  capture_inc inodom-notbare "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-nb.conf" "${loops[2]}"
+  inodom_teardown
+  
+  # action=repair（非 spare）+ domain=A → policy_action_allows(act_spare) 假 → 静默 return 1
+  inodom_run 1.2
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY path=inodom-bare* action=repair domain=A\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" >"$SUITE_TMP/inodom-rep.conf"
+  capture_inc inodom-repair "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-rep.conf" "${loops[2]}"
+  inodom_teardown
+  
+  # 上面 1412-1416 行已经记过：显式 -e/--metadata 撞上 “认不出 RAID 超级块” 那一支时，
+  # Incremental.c:193 的 free(st) 与 mdadm.c:1691-1694 的 free_super()+free() 是同一块内存，
+  # 上游必崩（g153 Q3/g154 A5、A6 三次实测都是 rc=139，文案倒是先打完了）。所以这一族
+  # 不建带 -e 的用例，“metadata type doesn't match” 那句只留在取证记录里。
+  # 0.90 阵列 + 域不符（不给 -e）：st==NULL 时 Incremental.c:901-921 要拿 sysfs 的
+  # text_version 反推 st2（superlist 里 super0 的 match_metadata_desc 才认 "0.90"），再按
+  # 那个版本名重问 action 门、进域门。这一支不碰写侧，两侧逐字全等。
+  inodom_run 0.90
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY path=inodom-bare* action=spare domain=B\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" >"$SUITE_TMP/inodom-90mis.conf"
+  capture_inc inodom-90-domain "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-90mis.conf" "${loops[2]}"
+  inodom_teardown
 
-  # ARRAY 行的 bitmap=：文件打不开 → “Could not open bitmap file”；能打开但不是位图 →
+  # 0.90 阵列 + 域匹配（g154 A4）：门全过，最后要 Manage_subdevs 真把盘加进去才有
+  # “added … as spare for md124”。候选 manage 侧的超级块采样 array_base_superblock() 只认
+  # 1.x（Superblock::read），0.90 上拿不到样本 → rv=1 → “failed to add …”（g166 A/B）。
+  # 分叉点在写侧而不在 POLICY 链，所以上面那条已经把域门钉死；这两条留在 known 表里当
+  # PARITY-MANAGE-090 的哨兵，超级块写侧补齐后会自动变绿。
+  inodom_run 0.90
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY path=inodom-bare* action=spare domain=A\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" >"$SUITE_TMP/inodom-90.conf"
+  capture_inc inodom-90 "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-90.conf" "${loops[2]}"
+  inodom_teardown
+
+  # 同一条链的直给版：upstream 写出一份 this=2/…/spare 的 0.90 超级块（g166 A 的
+  # --examine 与候选读侧逐字一致），候选退 1 且盘上什么都没写。
+  inodom_run 0.90
+  capture manage-add090 "$ARRAY" --manage "$ARRAY" --add "${loops[2]}"
+  inodom_teardown
+  
+  # 备盘规则不写 domain=：path= 规则在场 + 这块盘有 by-path 链接 → policy.c:386-393 的
+  # imsm 控制器域注入让 pol_find(pol_domain) 非空，try_spare 的静默门跨过去，最后
+  # array_try_spare 报 “not in a compatible domain”（g154 A1）。
+  inodom_run 1.2
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY path=inodom-bare* action=spare\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" >"$SUITE_TMP/inodom-nd.conf"
+  capture_inc inodom-nodomain "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-nd.conf" "${loops[2]}"
+  inodom_teardown
+  
+  # 整份配置一条 path= 都没有 → config_rules_has_path==0 → 上游不扫 by-path → 无注入
+  # → pol_find(pol_domain)==NULL → try_spare 静默 return 1（g154 A2）。
+  inodom_run 1.2
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY type=disk action=spare\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" >"$SUITE_TMP/inodom-np.conf"
+  capture_inc inodom-noopath "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-np.conf" "${loops[2]}"
+  inodom_teardown
+  
+  # 规则里有 path=（has_path==1），但这台盘在 by-path 下没有任何链接 → paths[0]==NULL
+  # → 同样不注入 → 同样静默（g154 A3）。拿 loops[3] 当这台盘。
+  inodom_run 1.2
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY type=disk action=spare\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" "${loops[3]}" >"$SUITE_TMP/inodom-nl.conf"
+  capture_inc inodom-nolink "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-nl.conf" "${loops[3]}"
+  inodom_teardown
+  
+  # domain=A,B 不拆逗号（阵列域集 {A}，备盘 "A,B" 整串 → domain_test 命中 "A" 后找 "B" 失败）
+  inodom_run 1.2
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY path=inodom-bare* action=spare domain=A,B\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" >"$SUITE_TMP/inodom-comma.conf"
+  capture_inc inodom-comma "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-comma.conf" "${loops[2]}"
+  inodom_teardown
+  
+  # 24 MiB 裸盘 vs 64 MiB 阵列 → “not adding … as it is too small”（g153 Q4）。小盘不
+  # 进 loops[]，所以这里自己把它洗成 is_bare() 能过的全零，再挂上 by-path 链接。
+  inodom_run 1.2
+  wipefs -a -f "$SMALL_LOOP" >/dev/null 2>&1 || true
+  dd if=/dev/zero of="$SMALL_LOOP" bs=512 count=16 conv=notrunc status=none
+  small_sectors="$(blockdev --getsize "$SMALL_LOOP")"
+  dd if=/dev/zero of="$SMALL_LOOP" bs=512 count=8 \
+    seek="$(( small_sectors - 8 ))" conv=notrunc status=none
+  ln -sf "$SMALL_LOOP" /dev/disk/by-path/inodom-small-0 2>/dev/null
+  printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY path=inodom-small* action=spare domain=A\n' \
+    "${loops[0]}" "${loops[1]}" "${loops[2]}" "$SMALL_LOOP" >"$SUITE_TMP/inodom-small.conf"
+  capture_inc inodom-toosmall "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-small.conf" "$SMALL_LOOP"
+  inodom_teardown
+  reset_members
+
+  # ---------- Assemble.c:488-499/560-603 的浮动 spare（used=3）族 (flo-*) ----------
+  # 造盘一律拿上游：md124 = raid1 两盘，再 --manage --add 进 loops[2] 让内核把
+  # raid_disk=-1 写回盘上（--manage --fail/--remove 造不出这种盘，那两个动作不改盘上
+  # dev_number，g163 实测 --examine 仍是 “Active device 1”），停阵后只抹备盘的 set_uuid
+  # → 一块几何完全对得上、只是没有阵列身份的浮动 spare。
+  # 两道发落（.state/vm-g164.sh / vm-g165.sh 两侧真值）：
+  #   收养门 Assemble.c:560-565 —— groups 空且（自动装配 或 --uuid 显式全 0）才收；
+  #   域门 Assemble.c:587-601 —— inargv 只排除 dt==0，扫描只认 dt==1。dt 的 metadata 传
+  #     NULL，所以 path_policy() 末尾注入的 imsm 控制器域（loop 盘恒为 "unknown"）也算
+  #     一条域；注入要同时满足“配置里有 path= 规则”和“这块盘有 by-path 链接”。
+  # 观察点是 stderr 里那句 “failed to add <spare> to <array>: Invalid argument” 在不在：
+  # 收下才会去 ADD_NEW_DISK，而这块备盘的 raid_disk=-1 落在 i<raid_disks*2 的槽位上，
+  # 内核必拒 EINVAL —— 顺带把 Assemble.c:1103-1107 那个 okcnt-- 钉成 “-1 drives”
+  # （g165 I 组，C 的 `unsigned int` 回绕，不是 0 drives）。
+  # 整族冻住 udev 执行队列：停阵触发的 64-md-raid-assembly.rules 会拿 IMPORT{program}
+  # 跑 `mdadm --incremental --export`，把刚停的阵抬回来（g160 的现场就是这么废的）。
+  flo_zero_uuid() { # 抹掉 1.2 超级块的 set_uuid（16..32）并重算校验和，与 reshape_patch 同构
+    python3 - "$1" <<'PY'
+import os
+import sys
+
+path = sys.argv[1]
+with open(path, 'r+b', buffering=0) as stream:
+    stream.seek(8 * 512)
+    raw = bytearray(stream.read(256))
+    assert int.from_bytes(raw[0:4], 'little') == 0xA92B4EFC, \
+        f"{path} 在 8KiB 处没有 1.2 超级块魔数，上一轮现场没清干净"
+    raw[16:32] = bytes(16)
+    max_dev = int.from_bytes(raw[220:224], 'little')
+    stream.seek(8 * 512)
+    body = bytearray(stream.read(256 + max_dev * 2))
+    body[216:220] = b'\0' * 4
+    total = 0
+    for position in range(0, len(body) - 3, 4):
+        total += 0 if position == 216 else int.from_bytes(body[position:position + 4], 'little')
+    if (len(body) - 4) % 4 == 2:
+        total += int.from_bytes(body[len(body) - 2:len(body)], 'little')
+    raw[216:220] = (((total & 0xFFFFFFFF) + (total >> 32)) & 0xFFFFFFFF).to_bytes(4, 'little')
+    stream.seek(8 * 512)
+    stream.write(raw)
+    os.fsync(stream.fileno())
+PY
+  }
+  # flo_setup <policy-body> <spare-by-path-link:0|1>：三行 DEVICE 固定给 loops[0..2]，
+  # 调用方需要 ARRAY 行时自己往 $SUITE_TMP/flo.conf 追加（uuid 在造完之后才取得到）。
+  flo_setup() {
+    "$MDADM_BIN" --stop "$ARRAY" >/dev/null 2>&1 || true
+    for dev in "${loops[@]:0:3}"; do
+      "$MDADM_BIN" --zero-superblock -f "$dev" >/dev/null 2>&1 || true
+    done
+    "$MDADM_BIN" --create "$ARRAY" --level raid1 --raid-devices 2 --metadata 1.2 \
+      --size 64M --assume-clean --run "${loops[0]}" "${loops[1]}" \
+      >"$CURRENT_DIR/flo-setup.log" 2>&1 || true
+    wait_idle "$ARRAY"
+    "$MDADM_BIN" --manage "$ARRAY" --add "${loops[2]}" >>"$CURRENT_DIR/flo-setup.log" 2>&1 || true
+    wait_roles_stable "$ARRAY"
+    "$MDADM_BIN" --stop "$ARRAY" >>"$CURRENT_DIR/flo-setup.log" 2>&1 || true
+    flo_zero_uuid "${loops[2]}"
+    rm -f /run/mdadm/map /dev/disk/by-path/flo-spare-0 /dev/disk/by-path/flo-mem-0
+    if [[ "$2" == 1 ]]; then
+      ln -sf "${loops[2]}" /dev/disk/by-path/flo-spare-0 2>/dev/null || true
+    fi
+    {
+      printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\n' "${loops[0]}" "${loops[1]}" "${loops[2]}"
+      printf '%s\n' "$1"
+    } >"$SUITE_TMP/flo.conf"
+    ensure_md_shell "$ARRAY"
+  }
+  flo_teardown() {
+    "$MDADM_BIN" --stop "$ARRAY" >/dev/null 2>&1 || true
+    rm -f /dev/disk/by-path/flo-spare-0 /dev/disk/by-path/flo-mem-0
+    reset_map
+  }
+
+  udevadm control --stop-exec-queue >/dev/null 2>&1 || true
+  # A：无 POLICY 行、无链接 → spare 一条域都没有 → dt=-1 → inargv 收下。
+  flo_setup '' 0
+  capture flo-inargv-nodomain "$ARRAY" --assemble --force --run "$ARRAY" \
+    -c "$SUITE_TMP/flo.conf" "${loops[@]:0:3}"
+  flo_teardown
+  # B：type=disk domain=A 给到域，阵列域集也是 {A} → dt=1 → 收下。
+  flo_setup 'POLICY type=disk domain=A' 0
+  capture flo-inargv-match "$ARRAY" --assemble --force --run "$ARRAY" \
+    -c "$SUITE_TMP/flo.conf" "${loops[@]:0:3}"
+  flo_teardown
+  # C：链接 + 一条 path= 规则 → 注入 "unknown"（成员侧 domain_merge 按 "1.x" 把它过滤掉，
+  # 备盘侧 domain_test(…, NULL) 不过滤）→ 域集 {A} 对不上 {A,unknown} → dt=0 → 丢。
+  flo_setup 'POLICY path=flo-spare* domain=A
+POLICY type=disk domain=A' 1
+  capture flo-inargv-inject "$ARRAY" --assemble --force --run "$ARRAY" \
+    -c "$SUITE_TMP/flo.conf" "${loops[@]:0:3}"
+  flo_teardown
+  # D：C 再给成员补一条 domain=unknown → 域集 {A,unknown} 全命中 → dt=1 → 收下，
+  # 顺带证明注入值字面就是 "unknown"。
+  flo_setup 'POLICY path=flo-spare* domain=A
+POLICY type=disk domain=A
+POLICY type=disk domain=unknown' 1
+  capture flo-inargv-unknown "$ARRAY" --assemble --force --run "$ARRAY" \
+    -c "$SUITE_TMP/flo.conf" "${loops[@]:0:3}"
+  flo_teardown
+  # E：--scan（inargv=0）+ 域匹配 → dt=1 → 收下。
+  flo_setup 'POLICY type=disk domain=A' 0
+  printf 'ARRAY %s uuid=%s\n' "$ARRAY" \
+    "$($MDADM_BIN --examine "${loops[0]}" | awk '/Array UUID/ {print $4}')" \
+    >>"$SUITE_TMP/flo.conf"
+  capture flo-scan-match "$ARRAY" --assemble --scan -c "$SUITE_TMP/flo.conf"
+  flo_teardown
+  # F：--scan + 无 POLICY → dt=-1，扫描这一支只认 dt==1 → 丢（A 的对照组）。
+  flo_setup '' 0
+  printf 'ARRAY %s uuid=%s\n' "$ARRAY" \
+    "$($MDADM_BIN --examine "${loops[0]}" | awk '/Array UUID/ {print $4}')" \
+    >>"$SUITE_TMP/flo.conf"
+  capture flo-scan-nodomain "$ARRAY" --assemble --scan -c "$SUITE_TMP/flo.conf"
+  flo_teardown
+  # G：只给这块浮动 spare（inargv=1）—— 收养门两条都不满足，域门又没有成员域可比，
+  # 备盘自己成不了阵 → select_devices 交回空表 → Assemble.c:1461 静默返 2。
+  flo_setup '' 0
+  capture flo-only-spare "$ARRAY" --assemble --force --run "$ARRAY" \
+    -c "$SUITE_TMP/flo.conf" "${loops[2]}"
+  flo_teardown
+  # H：备盘排在真成员之前 —— st 由第一块盘定下但 st->sb 仍是 NULL，真成员那几次的
+  # compare_super 在 `!st->sb` 上全部放行，阵列照样装配（顺序无关）。
+  flo_setup '' 0
+  capture flo-spare-first "$ARRAY" --assemble --force --run "$ARRAY" \
+    -c "$SUITE_TMP/flo.conf" "${loops[2]}" "${loops[0]}" "${loops[1]}"
+  flo_teardown
+  # I：--scan 自动装配 —— 第一轮收 L0+L1，第二轮只剩这块浮动 spare：auto_assem 让收养
+  # 门过去，ADD_NEW_DISK 必拒 → “assembled from -1 drives and 1 spare”。
+  flo_setup '' 0
+  capture flo-scan-only-spare "$ARRAY" --assemble --scan -c "$SUITE_TMP/flo.conf"
+  flo_teardown
+  clear_extra_shells
+  udevadm control --start-exec-queue >/dev/null 2>&1 || true
+  reset_members
+  
+  # ARRAY 行的 bitmap=：文件打不开 → "Could not open bitmap file"；能打开但不是位图 →
   # SET_BITMAP_FILE 失败 “Failed to set bitmapfile for”，两句都无 verbose 门。
   inc_setup raid1 2 1.2
   local inc_bm_uuid
@@ -1627,6 +2170,97 @@ run_suite() {
   stop_array manage-base-stop
   reset_members
 
+  # --re-add --update=devicesize：super1.c:1484-1495 UOPT_DEVICESIZE 只在 super_offset<
+  # data_offset 时把 sb->data_size 重算为 device_size - data_offset（misc->device_size
+  # 由 load_super1 从 get_dev_size(fd)>>9 填进）。造盘后先把 loops[0] 的 data_size@136
+  # 手动降到 1000 模拟“盘被缩过水”，assemble 只挂 loops[1] 让 kernel 不再持 loops[0]，
+  # 下游的 --re-add 就能落到 Manage.c:642 的 dev_open(O_RDWR)+update_super+store_super。
+  # VM g175 T1/T2 两侧真值。
+  create_array readd-devicesize-base raid1 2
+  stop_array readd-devicesize-stop
+  set_super_data_size "${loops[0]}" 1000
+  save_super readd-devicesize-pre "${loops[@]:0:2}"
+  capture readd-devicesize-asm "$ARRAY" --assemble "$ARRAY" --run --force "${loops[1]}"
+  capture readd-devicesize "$ARRAY" --manage "$ARRAY" --re-add "${loops[0]}" --update=devicesize
+  wait_idle "$ARRAY"
+  snapshot_state readd-devicesize-idle "$ARRAY"
+  save_super readd-devicesize "${loops[@]:0:2}"
+  stop_array readd-devicesize-end
+  reset_members
+
+  # parse 期三道门（mdadm.c:768-786）：--add 配 --update、白名单外、重复 --update。
+  # 都发生在进模式之前，阵列存在与否不影响结果，拿 loops[0] 的写法就够。
+  capture readd-devicesize-add "$ARRAY" --manage "$ARRAY" --add "${loops[0]}" --update=devicesize
+  capture readd-devicesize-bogus "$ARRAY" --manage "$ARRAY" --re-add "${loops[0]}" --update=bogus
+  capture readd-devicesize-dup "$ARRAY" --manage "$ARRAY" --re-add "${loops[0]}" --update=devicesize --update=name
+  capture readd-devicesize-superminor "$ARRAY" --manage "$ARRAY" --re-add "${loops[0]}" --update=super-minor
+  reset_members
+
+  # ---------- --re-add --update=bbl/no-bbl/force-no-bbl (super1.c:1366-1427) ----------
+  # 造法同 devicesize：建 2 盘 raid1 → stop → assemble --force 只挂 loops[1]（kernel 不再持
+  # loops[0]）→ --re-add loops[0] --update=X 落到 update_super+store_super。VM g176 T0-T5 两侧真值。
+  # BBL（无位图）：bb_off 从 create 的 16 重算到 80，bblog_size 保持 8、feature_map 不动。
+  create_array readd-bbl-base raid1 2
+  stop_array readd-bbl-stop
+  save_super readd-bbl-pre "${loops[@]:0:2}"
+  capture readd-bbl-asm "$ARRAY" --assemble "$ARRAY" --run --force "${loops[1]}"
+  capture readd-bbl "$ARRAY" --manage "$ARRAY" --re-add "${loops[0]}" --update=bbl
+  wait_idle "$ARRAY"
+  snapshot_state readd-bbl-idle "$ARRAY"
+  save_super readd-bbl "${loops[@]:0:2}"
+  stop_array readd-bbl-end
+  reset_members
+
+  # NO_BBL（无 active bbl，feature 0）：bblog_size/shift/offset 归零。
+  create_array readd-nobbl-base raid1 2
+  stop_array readd-nobbl-stop
+  capture readd-nobbl-asm "$ARRAY" --assemble "$ARRAY" --run --force "${loops[1]}"
+  capture readd-nobbl "$ARRAY" --manage "$ARRAY" --re-add "${loops[0]}" --update=no-bbl
+  wait_idle "$ARRAY"
+  snapshot_state readd-nobbl-idle "$ARRAY"
+  save_super readd-nobbl "${loops[@]:0:2}"
+  stop_array readd-nobbl-end
+  reset_members
+
+  # FORCE_NO_BBL（无 active bbl）：清 BAD_BLOCKS 位 + 归零 bblog_*（与 NO_BBL 同结果）。
+  create_array readd-forcenobbl-base raid1 2
+  stop_array readd-forcenobbl-stop
+  capture readd-forcenobbl-asm "$ARRAY" --assemble "$ARRAY" --run --force "${loops[1]}"
+  capture readd-forcenobbl "$ARRAY" --manage "$ARRAY" --re-add "${loops[0]}" --update=force-no-bbl
+  wait_idle "$ARRAY"
+  snapshot_state readd-forcenobbl-idle "$ARRAY"
+  save_super readd-forcenobbl "${loops[@]:0:2}"
+  stop_array readd-forcenobbl-end
+  reset_members
+
+  # FORCE_NO_BBL 撞 active bbl（loops[0] 预置 feat=0x8 shift=3 size=8 off=72）：清位 + 归零。
+  create_array readd-force-active-base raid1 2
+  stop_array readd-force-active-stop
+  set_super_bblog "${loops[0]}" 0x8 3 8 72
+  capture readd-force-active-asm "$ARRAY" --assemble "$ARRAY" --run --force "${loops[1]}"
+  capture readd-force-active "$ARRAY" --manage "$ARRAY" --re-add "${loops[0]}" --update=force-no-bbl
+  wait_idle "$ARRAY"
+  snapshot_state readd-force-active-idle "$ARRAY"
+  save_super readd-force-active "${loops[@]:0:2}"
+  stop_array readd-force-active-end
+  reset_members
+
+  # NO_BBL 撞 active bbl：super1.c:1414-1415 只 pr_err “Cannot remove active bbl”、字段不动，
+  # 随后 ADD_NEW_DISK 被内核拒 → rc=1 not_possible。VM g176 T5 两侧真值。
+  create_array readd-nobbl-active-base raid1 2
+  stop_array readd-nobbl-active-stop
+  set_super_bblog "${loops[0]}" 0x8 3 8 72
+  capture readd-nobbl-active-asm "$ARRAY" --assemble "$ARRAY" --run --force "${loops[1]}"
+  capture readd-nobbl-active "$ARRAY" --manage "$ARRAY" --re-add "${loops[0]}" --update=no-bbl
+  save_super readd-nobbl-active "${loops[@]:0:2}"
+  stop_array readd-nobbl-active-end
+  reset_members
+
+  # parse 门：--add 配 --update=bbl 仍 only allowed with --re-add；--update=bblhelp 白名单外拒。
+  capture readd-bbl-add "$ARRAY" --manage "$ARRAY" --add "${loops[0]}" --update=bbl
+  capture readd-bbl-bogus "$ARRAY" --manage "$ARRAY" --re-add "${loops[0]}" --update=bbl-not-a-value
+  reset_members
+
   create_array manage-flags-base raid1 2
   capture manage-add-flags "$ARRAY" --manage "$ARRAY" --add --write-mostly --failfast "${loops[3]}"
   wait_idle "$ARRAY"
@@ -1648,6 +2282,70 @@ run_suite() {
   snapshot_state manage-add-ff-idle "$ARRAY"
   save_super manage-add-ff "${loops[@]:0:6}"
   stop_array manage-flags-stop
+  reset_members
+
+  # ---------- is_remove_safe() 的“目标是谁”(mansel-*) ----------
+  # Manage.c:1299 排除的那台是 devnm2devid(devname + 5)：选择子**削掉前 5 个字符**再去
+  # /sys/block/<尾巴>/dev 查号。整盘路径 "/dev/loop19" 削完是 "loop19"（查得到，目标真的
+  # 被排掉）；号码写法 "7:19" 削完越界、裸名 "loop19" 削完是 "9"、分区路径削完是
+  # "loop19p1"（/sys/block 下没这目录）—— 这三种都是 devid=0，一台也排不掉。
+  # 在“只剩一台 SYNC”的降级 raid1 上差别就可见了：前者 avail 全零 → enough() 假 →
+  # “Cannot remove %s from %s, array will be failed.” + abort rc=1，阵列一个事件都不抬；
+  # 后者预检放行 → SET_DISK_FAULTY 照发，内核 md.c:7739-7758 先 md_error() 把最后一台
+  # SYNC 打下去再因 MD_BROKEN 回 EBUSY，于是“set device faulty failed for %s:  %s”（冒号后
+  # 两个空格）+ busy=1 → Manage.c:1729 退 2（VM g156 E/g157 B-F 两侧真值）。
+  mansel_setup() { # 建 2 盘 raid1 → fail+remove 掉第二台，留一台 SYNC 的降级运行阵列
+    reset_members
+    "$MDADM_BIN" --create "$ARRAY" --level raid1 --raid-devices 2 --metadata 1.2 \
+      --size 64M --assume-clean --run "${loops[0]}" "${loops[1]}" \
+      >"$CURRENT_DIR/mansel-setup.log" 2>&1 || true
+    wait_idle "$ARRAY"
+    "$MDADM_BIN" --manage "$ARRAY" --fail "${loops[1]}" >>"$CURRENT_DIR/mansel-setup.log" 2>&1 || true
+    "$MDADM_BIN" --manage "$ARRAY" --remove "${loops[1]}" >>"$CURRENT_DIR/mansel-setup.log" 2>&1 || true
+    wait_idle "$ARRAY"
+  }
+  # 整盘 loop 的号是 major 7 + 固定 minor，不随重建变动（分区节点的 259:* 会变，所以
+  # 这一族一律用整盘）。
+  mansel_numbers() { cat "/sys/class/block/${1#/dev/}/dev"; }
+
+  mansel_setup
+  capture mansel-fail-num "$ARRAY" --manage "$ARRAY" --fail "$(mansel_numbers "${loops[0]}")"
+  wait_idle "$ARRAY"
+  snapshot_state mansel-fail-num-idle "$ARRAY"
+
+  mansel_setup
+  capture mansel-fail-path "$ARRAY" --manage "$ARRAY" --fail "${loops[0]}"
+  wait_idle "$ARRAY"
+  snapshot_state mansel-fail-path-idle "$ARRAY"
+
+  # 裸 kernel-internal name：Manage.c:1509-1537 先试 dev-<名>/block/dev 拿号，拿到就
+  # sysfd=-1 继续走 ioctl，文案仍是命令行的原拼写。这一条同时钉住 sysfs_open() 的
+  # /md/ 层（sysfs.c:77-90，VM g158 实测目录名形如 dev-loop19）。
+  mansel_setup
+  capture mansel-fail-bare "$ARRAY" --manage "$ARRAY" --fail "${loops[0]#/dev/}"
+  wait_idle "$ARRAY"
+  snapshot_state mansel-fail-bare-idle "$ARRAY"
+
+  # 裸名在阵列的 dev-* 里找不到 → “does not appear to be a component of %s” + rc=1。
+  mansel_setup
+  capture mansel-fail-bare-miss "$ARRAY" --manage "$ARRAY" --fail raidman-no-such-name
+  wait_idle "$ARRAY"
+  snapshot_state mansel-fail-bare-miss-idle "$ARRAY"
+
+  # 路径写法连 stat 都失败 → util.c:717-723 stat_is_blkdev() 先打“stat failed for %s: %s”
+  # 再 abort（候选以前静默退 1）。
+  mansel_setup
+  capture mansel-fail-stat "$ARRAY" --manage "$ARRAY" --fail /dev/raidman-nosuch-dev
+  snapshot_state mansel-fail-stat-idle "$ARRAY"
+
+  # 普通文件：dev_open(O_RDONLY|O_DIRECT) 开得动，而 Manage.c:1543 不看 fstat_is_blkdev()
+  # 的返回值 → 先“is not a block device.”，再带着初值为 0 的 dev_t rdev（Manage.c:1416）
+  # 下发，内核找不到那台 rdev → 两句一起出去，rc=1。
+  mansel_setup
+  printf 'not-a-device\n' >"$SUITE_TMP/mansel-plain"
+  capture mansel-fail-file "$ARRAY" --manage "$ARRAY" --fail "$SUITE_TMP/mansel-plain"
+  snapshot_state mansel-fail-file-idle "$ARRAY"
+  stop_array mansel-stop
   reset_members
 
   # write_init_super1()（super1.c:2145-2149）写完新盘超级块后紧接着调 write_bitmap1
@@ -2597,6 +3295,105 @@ run_suite() {
   save_super csumrun90-after "${loops[@]:0:2}"
   stop_array csumrun90-stop
   reset_members
+
+  # ---------- cluster-md 位图用例族（--update=nodes / home-cluster / no-bitmap） ----------
+  # 读侧：crafted nodes=3, ver=5(clustered), area=0(clean)
+  clu_setup 1.2 internal 3 parityclu 5 0
+  capture clu-x-read "$ARRAY" --examine-bitmap "${loops[0]}"
+  clu_snap clu-x-read 1.2 4 "${loops[@]:0:2}"
+  capture clu-x-brief "$ARRAY" --examine-bitmap --brief "${loops[0]}"
+  capture clu-examine "$ARRAY" --examine "${loops[0]}"
+  capture clu-detail "$ARRAY" --detail "${loops[0]}"
+  save_super clu-read "${loops[@]:0:2}"
+  reset_members
+
+  # --update=home-cluster：ver=4 的非集群位图只改 cluster_name，不重建槽
+  clu_setup 1.2 internal 2 parityv4 4 0
+  capture clu-hc-assemble "$ARRAY" --assemble "$ARRAY" "${loops[@]:0:2}" \
+    --update=home-cluster --home-cluster=newname
+  clu_snap clu-hc-assemble 1.2 3 "${loops[@]:0:2}"
+  save_super clu-hc-assemble "${loops[@]:0:2}"
+  stop_array clu-hc-stop
+  reset_members
+
+  # --update=nodes 扩容：从 3 槽扩到 4 槽
+  clu_setup 1.2 internal 3 parityclu 5 0
+  capture clu-nodes4-assemble "$ARRAY" --assemble "$ARRAY" "${loops[@]:0:2}" \
+    --update=nodes --nodes=4 --home-cluster=growclu
+  clu_snap clu-nodes4-assemble 1.2 5 "${loops[@]:0:2}"
+  stop_array clu-nodes4-stop
+  reset_members
+
+  # --update=nodes 超出空间门（nodes=255，per_node*255 > 512*(data-super)-4096）
+  clu_setup 1.2 internal 3 parityclu 5 0
+  capture clu-nodes-max "$ARRAY" --assemble "$ARRAY" "${loops[@]:0:2}" \
+    --update=nodes --nodes=255 --home-cluster=overflow
+  reset_members
+
+  # --update=nodes 在 1.1 上：cluster-md 只支持 1.2，应报错退出
+  clu_setup 1.1 internal 2 parity11 5 0
+  capture clu-nodes-11 "$ARRAY" --assemble "$ARRAY" "${loops[@]:0:2}" \
+    --update=nodes --nodes=3 --home-cluster=testclu
+  reset_members
+
+  # --update=no-bitmap on clean clustered bms：resync→MaxSector（可观测，不触发内核同步）
+  clu_setup 1.2 internal 2 par-clean 5 0
+  for dev in "${loops[@]:0:2}"; do clu_resync "$dev" 1.2 0; done
+  capture clu-nobitmap-clean "$ARRAY" --assemble "$ARRAY" "${loops[@]:0:2}" \
+    --update=no-bitmap
+  save_super clu-nobitmap-clean "${loops[@]:0:2}"
+  clu_snap clu-nobitmap-clean 1.2 3 "${loops[@]:0:2}"
+  stop_array clu-nobitmap-clean-stop
+  reset_members
+
+  # --update=no-bitmap on dirty clustered bms：IsBitmapDirty→true，不推 resync。
+  # 阵列启动后内核异步 resync 从 0 开始推进 → resync_offset 非确定性 →
+  # 只比 output + bms snap，不比 save_super/state。
+  clu_setup 1.2 internal 2 par-dirty 5 255
+  for dev in "${loops[@]:0:2}"; do clu_resync "$dev" 1.2 0; done
+  capture clu-nobitmap-dirty "" --assemble "$ARRAY" "${loops[@]:0:2}" \
+    --update=no-bitmap
+  clu_snap clu-nobitmap-dirty 1.2 3 "${loops[@]:0:2}"
+  stop_array clu-nobitmap-dirty-stop
+  reset_members
+
+  # --assemble --nodes=N --home-cluster=X：不靠 --update，直接建 clustered 阵列
+  clu_setup 1.2 internal - - - 0
+  capture clu-asm-nodes "$ARRAY" --assemble "$ARRAY" "${loops[@]:0:2}" \
+    --nodes=3 --home-cluster=directasm
+  clu_snap clu-asm-nodes 1.2 4 "${loops[@]:0:2}"
+  save_super clu-asm-nodes "${loops[@]:0:2}"
+  stop_array clu-asm-nodes-stop
+  reset_members
+
+  # 0.90 元数据的 clustered 读侧（write_bitmap0 路径）
+  clu_setup 0.90 internal 2 parity090 5 0
+  capture clu090-x-read "$ARRAY" --examine-bitmap "${loops[0]}"
+  capture clu090-examine "$ARRAY" --examine "${loops[0]}"
+  save_super clu090-read "${loops[@]:0:2}"
+  reset_members
+
+  # 0.90 --update=home-cluster
+  clu_setup 0.90 internal 2 parityv4 4 0
+  capture clu090-hc "$ARRAY" --assemble "$ARRAY" "${loops[@]:0:2}" \
+    --update=home-cluster --home-cluster=newname090
+  save_super clu090-hc "${loops[@]:0:2}"
+  stop_array clu090-hc-stop
+  reset_members
+
+  # --prefer=<子串>：map_dev_preferred(lib.c:276) 按 preferred 桶（/dev/md/ 或 strstr）
+  # 取最短成员名。loops[] 在两轮套件里同一批设备复用，/dev/block/MAJ:MIN 与
+  # /dev/disk/by-diskseq/N 都随 loop 创建固定，两侧逐字相同。
+  reset_members
+  capture prefer-create "$ARRAY" --create "$ARRAY" --level raid1 --raid-devices 2 \
+    --metadata 1.2 --size 64M --assume-clean --run "${loops[@]:0:2}"
+  wait_idle "$ARRAY"
+  capture prefer-block "$ARRAY" --detail --prefer=block "$ARRAY"
+  capture prefer-disk "$ARRAY" --detail --prefer=disk "$ARRAY"
+  capture prefer-nomatch "$ARRAY" --detail --prefer=mapper "$ARRAY"
+  capture prefer-brief "$ARRAY" --detail --brief -v --prefer=disk "$ARRAY"
+  stop_array prefer-stop
+  reset_members
 }
 
 reset_partition_members() {
@@ -2674,6 +3471,9 @@ known = {
     # 真值由 VM g69 逐条钉住，不再列入已知边界。
     'query-inactive': 'PARITY-UPSTREAM-BUG',
     'grow-shrink': 'PARITY-GROW-SHRINK',
+    # 0.90 阵列的加盘：manage 侧的超级块采样只认 1.x，见 README 的 PARITY-MANAGE-090。
+    'inodom-90': 'PARITY-MANAGE-090',
+    'manage-add090': 'PARITY-MANAGE-090',
     # --assemble --scan / --incremental 的设备名与 chosen 已按 create_mddev 对齐
     # （mdopen.c:188-381），外部位图文件（CreateBitmap + SET_BITMAP_FILE）已在
     # create/build/grow/assemble 四个入口实现，不再列入已知边界。
@@ -2733,6 +3533,12 @@ def normalize_super(text):
     for row in rows:
         row['array_uuid'] = '<UUID>'
         row['device_uuid'] = '<UUID>'
+        # 盘上 md 超级块的 events@200 与 Update Time 同性质：内核 md_update_sb() 经 safemode
+        # 定时器（默认 20s）与后台 recovery 异步回写，两次独立跑（ref / candidate）落在不同的
+        # 提交次数上（parity-v60 的 readd-bbl：ref=3、candidate=4，bblog_*/feature_map 全等）。
+        # 第 14 节 “不能拿 Events 绝对值当断言” 与此同源，Events 的读侧回归由 --detail/--examine
+        # 的输出文本用例守住，这里与 bitmap 的 events 一样按 volatile 归一。
+        row['events'] = '<VOLATILE>'
         bitmap = row.get('bitmap')
         if isinstance(bitmap, dict):
             # 位图超级块的 UUID 就是阵列 UUID；events / events_cleared 由内核在
@@ -2759,14 +3565,17 @@ for exit_path in sorted(ref_dir.glob('*.exit')):
     if ref_exit != cand_exit and case not in known:
         issues.append(f'exit {ref_exit} != {cand_exit}')
         category = 'FAIL'
-    for suffix in ('state', 'super', 'cross.status', 'recovery', 'creating', 'map', 'rules'):
+    for suffix in ('state', 'super', 'cross.status', 'recovery', 'creating', 'map', 'rules', 'bms'):
         ref_file = ref_dir / f'{case}.{suffix}'
         cand_file = report / 'candidate' / f'{case}.{suffix}'
         if not ref_file.exists() and not cand_file.exists():
             continue
         left = read(ref_file)
         right = read(cand_file)
-        if suffix == 'state' and case.startswith('grow-') and not case.endswith('-idle') and \
+        # re-add 之后 raid1 的 rebuild 同样是内核异步推进：capture 抓到的立即 .state
+        # 可能一侧已 in_sync、另一侧还在 spare/write-pending（parity-v60 的 readd-* 4 例），
+        # 与 grow- 同源，一律改用 wait_idle 之后的 -idle.state 做严格比较。
+        if suffix == 'state' and case.startswith(('grow-', 'readd-')) and not case.endswith('-idle') and \
                 (ref_dir / f'{case}-idle.state').exists() and \
                 (report / 'candidate' / f'{case}-idle.state').exists():
             # grow 由内核异步推进；立即状态仅作诊断，严格语义比较使用 idle 快照。

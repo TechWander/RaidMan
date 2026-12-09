@@ -156,6 +156,34 @@ expect_case "build clustered 先查集群名" 1 stderr "mdadm: The md can't get 
 # 去 conf_get_homecluster()/get_cluster_name()（util.c:2315 读 /etc/cluster/cluster.conf），
 # 没有集群配置的机器上上游就是这句退 1；候选同样不接 cluster-md，但走的是同一条链。
 expect_case "clustered 位图无集群配置" 1 stderr "mdadm: The md can't get cluster name" --create /dev/md0 --level=raid1 --bitmap=clustered /dev/sda /dev/sdb
+# ---- 集群选项门族（VM g171 A1–A7 两侧逐字全等）----
+# mdadm.c:612-614 只给 ASSEMBLE|GROW|CREATE 认 Nodes，mdadm.c:621-622 只给
+# CREATE|ASSEMBLE 认 ClusterName；两道门都在 getopt 循环里（mdadm.c:1185-1192），
+# 比 mdadm.c:1346 的集群名兜底门更早，所以 --detail --bitmap=clustered 也不能先撞集群名。
+expect_case "nodes 不属于 misc" 2 stderr ":option --nodes not valid in misc mode" --detail /dev/md0 --nodes=3
+expect_case "nodes 不属于 build" 2 stderr ":option --nodes not valid in build mode" --build /dev/md9 --level=raid1 -n 2 --nodes=3 /dev/raidman-nope-a /dev/raidman-nope-b
+expect_case "nodes 不属于 manage" 2 stderr ":option --nodes not valid in manage mode" --add /dev/sda /dev/md9 --nodes=3
+expect_case "nodes 不属于 incremental" 2 stderr ":option --nodes not valid in incremental mode" --incremental --run --nodes=3 /dev/sda
+expect_case "home-cluster 不属于 grow" 2 stderr ":option --home-cluster not valid in grow mode" --grow /dev/md9 --home-cluster=c1
+expect_case "home-cluster 不属于 misc" 2 stderr ":option --home-cluster not valid in misc mode" --detail /dev/md0 --home-cluster=c1
+# mdadm.c:615-618：--nodes 走 parse_num 且必须 >=2，非法值逐字带上原始文本。
+for value in 1 0 x -1 3x; do
+  expect_case "nodes 取值 $value" 2 stderr "clustered array needs two nodes at least: $value" --assemble /dev/md0 --nodes=$value
+done
+# mdadm.c:624-627：集群名只卡长度（>64 退 2），空串与 64 字节都能走到后面的装配链。
+expect_case "home-cluster 超长" 2 stderr "mdadm: Cluster name too big." --assemble /dev/md0 "--home-cluster=$(printf 'c%.0s' $(seq 65))"
+# mdadm.c:1356-1359：--update=nodes 必须同时给 --nodes；不给集群名时 1346 的集群名门先退。
+expect_case "update=nodes 缺 nodes" 1 stderr "mdadm: Please specify nodes number with --nodes" --assemble /dev/md0 --update=nodes
+expect_case "update=nodes 配非法 nodes" 2 stderr "mdadm: clustered array needs two nodes at least: 1" --assemble /dev/md0 --update=nodes --nodes=1
+# mdadm.c:1496-1502 在模式 switch 里、CREATE 的 -n 门之前；clustered 的 CREATE 又被
+# mdadm.c:1378-1384 的 dlm 锁挡在前面，所以这两句永远不会同时出现。
+expect_case "create nodes 需 clustered 位图" 1 stderr "mdadm: --nodes argument only compatible with --bitmap=clustered" --create /dev/md0 --level=raid1 --bitmap=internal --nodes=3 --home-cluster=c1 /dev/sda /dev/sdb
+expect_case "create clustered 先卡 dlm" 1 stderr "mdadm: Something wrong with dlm library" --create /dev/md0 --level=raid1 -n 2 --bitmap=clustered --home-cluster=c1 /dev/sda /dev/sdb
+# ASSEMBLE 的 --update=nodes / --update=home-cluster 已接到 Assemble.c:694-699 的
+# write_bitmap（super1.c:2682-2819 / super0.c:1219-1266），解析阶段必须放行；真正的
+# 落盘等价性在 parity 的 clu-* 用例族里校。
+expect_status "assemble update=home-cluster 可解析" 1 --assemble /dev/raidman-nope --update=home-cluster --home-cluster=c1
+expect_status "assemble update=nodes 可解析" 1 --assemble /dev/raidman-nope --update=nodes --nodes=3 --home-cluster=c1
 # 带 '/' 的位图取值不再被识别层拒绝，原生后端会先按 --grow 的设备打开顺序报错。
 expect_case "外部位图交由后端处理" 1 stderr "error opening /dev/md9: No such file or directory" --grow /dev/md9 --bitmap=/var/tmp/bitmap
 expect_case "bitmap-chunk 非 2 的幂" 2 stderr "invalid bitmap chunksize: 3" --create /dev/md0 --level=raid1 --bitmap-chunk=3 /dev/sda /dev/sdb

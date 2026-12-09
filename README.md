@@ -414,21 +414,24 @@ The reference baseline is upstream `mdadm - v4.3` (Ubuntu `4.3-1ubuntu2.1`). `sc
 both implementations against the same loop devices and compares exit codes, stdout/stderr, sysfs state,
 settled superblock fields (0.90 and 1.x) and cross-implementation `--examine` results.
 
-Latest recorded full run (parity-v56, binary md5 `7d8c3ac8…`): **575 cases, 0 failures, 0 unclassified
-format diffs** — 574 byte-for-byte identical, 1 hitting a documented known-boundary marker. The suite grew
+Latest recorded full run (parity-v60, binary md5 `e93abc39…`): **671 cases, 0 failures, 0 unclassified
+format diffs** — 668 byte-for-byte / semantically identical, 3 hitting documented known-boundary markers. The suite grew
 from 151 cases at parity-v14 by adding the bitmap chain (internal and file-based), `0.90`/`1.0`/`1.1`
 metadata, named arrays (`/dev/md/<name>` + `/run/mdadm/map`), `--dump`/`--restore`, the config-file warning
 family, the parse-time syntax gates, the create-time filesystem/partition-table checks, the whole
 `--incremental` chain (`Incremental.c:49-644`, 25+ cases) and the POLICY-line → `--udev-rules` generator
-(`policy.c:479-928`). Since then (parity-v46 → v51 → v56, 414 → 551 → 575 cases without dropping one) the
+(`policy.c:479-928`). Since then (parity-v46 → v51 → v56 → v59 → v60, 414 → 551 → 575 → 623 → 671 cases without dropping one) the
 suite picked up the POLICY `auto=` consumer gate (`incpol-*`/`scanpol-*`, 24), the checksum-agnostic
 superblock read side (`csum*`, 33), the `--force` assembly semantics (`force-*`, 30), the `--grow` gate order
 with the RAID1 shortcut and linear `--add` (`grow*`, 61 — family sizes here count the `.state`/`.super`
 snapshot rows of each scenario, so they are not additive), the `--stop` busy cases (`stopbusy-*`, 8), the
-event-margin messages (`marg-*`, 4), the `--add` bitmap-area copy (`addbm-*`, 3) and the crafted
-in-flight-reshape family (`res-*`/`incres-*`, 24 — the whole v51 → v56 delta: the `Grow_restart()` backup
-scan, the `Need a backup file` gate, both `--update=revert-reshape` branches and the `--incremental`
-refusal). Since parity-v40 the comparator no
+event-margin messages (`marg-*`, 4), the `--add` bitmap-area copy (`addbm-*`, 3), the crafted
+in-flight-reshape family (`res-*`/`incres-*`, 24), the cluster-md bitmap family (`clu-*`/`clu090-*`, 20 —
+`write_bitmap1`/`write_bitmap0`/`is_bitmap_dirty`/`UOPT_NO_BITMAP` branches, see
+[docs/feature-audit.md §28](docs/feature-audit.md#28-cluster-md-bitmap)) and the floating-spare domain
+gate (`flo-*`, 9), the `--prefer` display-name chain (`prefer-*`, 6 — `map_dev_preferred`,
+`lib.c:276`, docs/feature-audit.md §29) and the MANAGE `--re-add --update=devicesize/bbl/no-bbl/force-no-bbl`
+family (`readd-*`, 42 — `super1.c:1366-1427`/`1484-1495`, §29). Since parity-v40 the comparator no
 longer folds the bare program name at the start of a line, so the compile-time `Name[] = "mdadm"` prefix
 (`mdadm.c:41`) is compared literally; the `PARITY-FORMAT` bucket also stopped passing unregistered cases.
 Cases whose immediate sysfs member snapshot can catch the kernel's asynchronous `blocked` window
@@ -442,18 +445,21 @@ Known boundary markers accepted by the parity script:
 
 | Marker | Meaning |
 |---|---|
-| `PARITY-GROW-SHRINK` | shrinking `raid-devices` (RAID6→RAID5) is out of scope — hit by the `grow-shrink` case (the only known-boundary case in parity-v56) |
+| `PARITY-GROW-SHRINK` | shrinking `raid-devices` (RAID6→RAID5) is out of scope — hit by the `grow-shrink` case |
 | `PARITY-KERNEL-RESHAPE-LEAK` | name used in the stress/perf records for a kernel md/raid5 reshape deadlock that upstream mdadm reproduces identically; not an implementation difference and not scored per case |
-| `PARITY-UPSTREAM-BUG` | registered for `query-inactive`, but no parity-v56 case hits it: with the current harness reset the node is gone after `--stop`, so both sides print `cannot open /dev/md124: No such file or directory` and the case is byte-identical. The upstream crash it documents is real and still not replicated — on a node that exists while the array has no level, upstream `--query` reaches `map_num_s()` with `UnSet` and dies on `assert(ret)` at `maps.c:213` (exit 134, seen in parity-v41), whereas the candidate prints `does not appear to be active.` and exits 1 |
-| `PARITY-FORMAT`, `PARITY-MISC`, `PARITY-TEST-EXTENSION` | still classified by the script, but no parity-v56 case hits them: help and prompt text is transcribed verbatim (`crates/core/src/help.rs`), the `--misc` family and the `--test` exit codes match upstream. Unregistered format diffs now fail the run instead of being silently accepted |
+| `PARITY-UPSTREAM-BUG` | registered for `query-inactive`, but no parity-v60 case hits it: with the current harness reset the node is gone after `--stop`, so both sides print `cannot open /dev/md124: No such file or directory` and the case is byte-identical. The upstream crash it documents is real and still not replicated — on a node that exists while the array has no level, upstream `--query` reaches `map_num_s()` with `UnSet` and dies on `assert(ret)` at `maps.c:213` (exit 134, seen in parity-v41), whereas the candidate prints `does not appear to be active.` and exits 1 |
+| `PARITY-FORMAT`, `PARITY-MISC`, `PARITY-TEST-EXTENSION` | still classified by the script, but no parity-v60 case hits them: help and prompt text is transcribed verbatim (`crates/core/src/help.rs`), the `--misc` family and the `--test` exit codes match upstream. Unregistered format diffs now fail the run instead of being silently accepted |
+| `PARITY-MANAGE-090` | adding a disk to a **0.90** array is not implemented on the candidate side: `array_base_superblock()` only samples 1.x superblocks (`Superblock::read`), so `Manage_subdevs()` fails before writing anything. Upstream `add_to_super0()`+`write_init_super0()` succeeds — `--incremental` prints `added /dev/loopN as spare for mdX` and `--manage --add` prints `added /dev/loopN`, both exit 0, while the candidate prints `failed to add …`/`raidman-mdadm: 参数错误: 阵列没有可用的 1.2 持久超级块` and exits 1 (g166 evidence in `.state/g166-both.txt`). The candidate reads 0.90 arrays fine — its `--examine` on a disk written by upstream is byte-identical — and the domain gate on the same path is locked verbatim by the `inodom-90-domain` case, so only the write side is open. Registered for `inodom-90` and `manage-add090`, which turn green on their own once `super0` writing lands |
 
 ### End-to-end performance against upstream
 
 Same VM, same loop devices, warm cache, alternating A/B, **15 rounds** per scenario, median of wall clock.
-The delivery baseline below (`/tmp/raidman-mdadm` md5 `7d8c3ac8…`) is the same pair of binaries used for
-the full parity run (parity-v56 = 575 cases / 574 byte-identical / 1 known boundary / **0 fail**) and for
-`scripts/test-all.sh`; all 300 samples (10 scenarios × 15 rounds × 2 sides) are in `.state/bench-v23.csv`
-with nothing dropped (`rc != 0`: 0 samples):
+The delivery binaries (`raidman-mdadm` md5 `e93abc39…`) back the full parity run (parity-v60 = 671
+cases / 668 byte-identical / 3 known boundary / **0 fail**) and `scripts/test-all.sh`; the bench-v23
+medians below were sampled on the prior baseline binary `04ebdad3…` (parity-v59) and carry over, since
+this batch only adds `--prefer` (default-off) and the re-add paths, none of which touch these 10 hot
+scenarios; all 300 samples (10 scenarios × 15 rounds × 2 sides) are in `.state/bench-v23.csv` with
+nothing dropped (`rc != 0`: 0 samples):
 
 | scenario | candidate / upstream median | ratio | note |
 |---|---|---|---|

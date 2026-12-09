@@ -1499,6 +1499,21 @@ impl MdCommand {
         text
     }
 
+    /// 对齐上游 mdadm.c:757 的 `case 'U': if (... == UOPT_BYTEORDER && c.metadata)`：
+    /// `c.metadata` 只在 getopt 单遍循环里 `--metadata`/`-e` 令牌已先于本条 `--update`
+    /// 令牌被解析时才非零，所以这条互斥是 argv 顺序相关的——`-e 1.2 --update=byteorder`
+    /// 报错、`--update=byteorder -e 1.2` 放行（VM g177 两侧实测：前者都 rc=2 逐字一致，
+    /// 后者上游退 1 继续装配）。返回是否存在严格早于 `--update` 令牌的 `--metadata` 令牌。
+    fn metadata_precedes_update(&self) -> bool {
+        match (
+            first_option_index(&self.raw, &["--metadata"], 'e'),
+            first_option_index(&self.raw, &["--update"], 'U'),
+        ) {
+            (Some(metadata), Some(update)) => metadata < update,
+            _ => false,
+        }
+    }
+
     /// mdadm.c:723-786 的 -U 语法。上游顺序是：模式判定（其余模式在 mdadm.c:1182 以
     /// “:option --update not valid in <mode> mode” exit 2）→ 重复赋值 → misc 模式必须有
     /// --subarray → map_name → invalid/help → byteorder 不得与 --metadata 同用。Manage 的
@@ -1574,8 +1589,11 @@ impl MdCommand {
                     }))
                 }
                 _ if known.is_some() => {
-                    // mdadm.c:757-761：--update=byteorder 与显式 --metadata 互斥。
-                    if *value == "byteorder" && self.option("--metadata").is_some() {
+                    // mdadm.c:757-761：--update=byteorder 与“已在 argv 里先出现的” --metadata
+                    // 互斥。上游是在 case 'U' 处读 `c.metadata`，而 c.metadata 只有在 `-e`/`--metadata`
+                    // 令牌先于本条 `-U` 被 getopt 解析时才置位，故按 argv 顺序判定（见
+                    // metadata_precedes_update 与 g177 两侧实测）。
+                    if *value == "byteorder" && self.metadata_precedes_update() {
                         return Err(RaidError::Command {
                             code: 2,
                             stderr: "mdadm: must not set metadata type with --update=byteorder.\n"
@@ -5168,6 +5186,59 @@ mod tests {
                 ref stderr,
             } => {
                 assert!(stderr.contains("only allowed with --re-add"), "{stderr}");
+            }
+            other => panic!("非预期错误: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn byteorder_metadata_exclusivity_is_argv_order_dependent() {
+        // 上游 mdadm.c:757 的 case 'U' 读 c.metadata，只有 `-e`/`--metadata` 令牌先于本条
+        // `-U byteorder` 被 getopt 解析才置位，所以这条互斥退 2 是 argv 顺序相关的（VM g177
+        // 两侧实测）。
+        // metadata 在前：退 2 逐字报错（parse 早于 super-user 门，root/非 root 一致）。
+        let first = parse(&[
+            "--assemble",
+            "/dev/md0",
+            "--metadata=1.2",
+            "--update=byteorder",
+        ]);
+        match first
+            .validate_update()
+            .expect_err("--metadata 先于 --update=byteorder 要拒")
+        {
+            RaidError::Command {
+                code: 2,
+                ref stderr,
+            } => assert!(
+                stderr.contains("must not set metadata type with --update=byteorder"),
+                "{stderr}"
+            ),
+            other => panic!("非预期错误: {other:?}"),
+        }
+        // byteorder 在前：上游 case 'U' 处 c.metadata 仍为 0，validate_update 不该报互斥。
+        parse(&[
+            "--assemble",
+            "/dev/md0",
+            "--update=byteorder",
+            "--metadata=1.2",
+        ])
+        .validate_update()
+        .expect("--update=byteorder 先于 --metadata 不该报互斥");
+        // 单独 --update=byteorder（无 --metadata）同样不报。
+        parse(&["--assemble", "/dev/md0", "--update=byteorder"])
+            .validate_update()
+            .expect("单独 --update=byteorder 不该报互斥");
+        // 短选项 -e 也计入顺序：-e 先于 -U 时退 2。
+        match parse(&["--assemble", "/dev/md0", "-e", "1.2", "-U", "byteorder"])
+            .validate_update()
+            .expect_err("-e 先于 -U byteorder 要拒")
+        {
+            RaidError::Command {
+                code: 2,
+                ref stderr,
+            } => {
+                assert!(stderr.contains("must not set metadata"), "{stderr}")
             }
             other => panic!("非预期错误: {other:?}"),
         }

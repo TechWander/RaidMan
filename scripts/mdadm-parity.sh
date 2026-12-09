@@ -1633,6 +1633,15 @@ run_suite() {
   stop_array scanpol-alias-stop
   reset_members
 
+  # ---------- mdadm.c:757 的 --update=byteorder × --metadata argv 顺序依赖 ----------
+  # 上游在 getopt 单遍循环的 case 'U' 处读 c.metadata，只在 `-e`/`--metadata` 令牌先于本条
+  # `-U` 被解析时才置位，所以这条互斥退 2 是 argv 顺序相关的（VM g177 两侧实测）：
+  # metadata 在前 → 退 2 “must not set metadata type with --update=byteorder.”；
+  # byteorder 在前 → 放行到运行期的 --scan 门，退 1 “--update not meaningful with a --scan
+  # assembly.”。配 --scan 时两道门都排在设备扫描之前，无副作用。
+  capture assemble-byteorder-meta-first "$ARRAY" --assemble --metadata=1.2 --update=byteorder --scan
+  capture assemble-byteorder-first "$ARRAY" --assemble --update=byteorder --metadata=1.2 --scan
+
   # ---------- policy.c:463-928 POLICY 行 → --udev-rules ----------
   # 取证脚本 .state/vm-g85.sh 的上游实测：Write_rules() 自己不读配置，能不能出规则
   # 取决于 mdadm.c:1329-1330 那道 --homehost 门；规则序是文件倒序（policyline 头插）、

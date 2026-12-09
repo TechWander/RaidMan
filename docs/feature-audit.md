@@ -255,7 +255,7 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 | ~~>100 GiB 设备上上游自动启用 internal write-intent bitmap~~ | **已关闭**（v19–v20）：`--bitmap=internal`/`<路径>`/`none` 在 create/build/grow/assemble 四个入口落码，位图空间按上游 `choose_bm_space()`，>100 GiB 的自动启用同样复刻 | — |
 | ~~`/dev/md/<name>` 自动装配命名~~ | **已关闭**（v30–v32）：取名、节点创建、`/run/mdadm/map` 读写与 `--stop`/`--detail --scan` 的按 map 取名都已实现 | — |
 | ~~`--incremental <dev>` 主链~~ | **已关闭**（本轮）：`Incremental.c:49-644` 的门序、5a/5b、`count_active`/`enough` 启动判定、`--export` 三行与退出码都已落码，`IncrementalScan()` 改按 `/run/mdadm/map` 遍历；真值见第 9 节 | container 分支（external metadata）仍在 7.1；POLICY 行的**生产端**与消费端的 `auto=` 已关闭（见第 12、13 节），`action=`/`domain=` 两支也已关闭（本轮，见第 25 节） |
-| ~~`--update` 各子动作~~ | **全部已关闭**（v29–v31 + 本轮）：1.x 的 `uuid/name/homehost/super-minor/resync-byte/ nopdl summaries` 与 0.90 的对应子动作、`metadata`（0.90→1.0 现造超级块）、`byteorder`、**`revert-reshape`**（两支全复刻，含 `--invalid-backup` 捷径与 `delta_disks` 的无符号比较，见 24.4）都已按上游文案与退出码落码；cluster 专用的 `nodes`/`home-cluster` 也已关闭（见第 28 节）；**MANAGE 侧的 `--re-add --update=devicesize/bbl/no-bbl/force-no-bbl` 四值本轮也已关闭**（`apply_readd_devicesize`/`apply_readd_bbl` 复刻 `super1.c:1366-1427`/`1484-1495` 的三支，走 `update_super1`+`store_super` 落盘，见第 29 节） | 靠备份文件搬数据的 reshape 续做场景需要断电用例 |
+| ~~`--update` 各子动作~~ | **全部已关闭**（v29–v31 + 本轮）：1.x 的 `uuid/name/homehost/super-minor/resync-byte/ nopdl summaries` 与 0.90 的对应子动作、`metadata`（0.90→1.0 现造超级块）、`byteorder`、**`revert-reshape`**（两支全复刻，含 `--invalid-backup` 捷径与 `delta_disks` 的无符号比较，见 24.4）都已按上游文案与退出码落码；cluster 专用的 `nodes`/`home-cluster` 也已关闭（见第 28 节）；**MANAGE 侧的 `--re-add --update=devicesize/bbl/no-bbl/force-no-bbl` 四值也已关闭**（`apply_readd_devicesize`/`apply_readd_bbl` 复刻 `super1.c:1366-1427`/`1484-1495` 的三支，走 `update_super1`+`store_super` 落盘，见第 29 节）；本轮再把 `--update=byteorder` 与 `--metadata` 的互斥改为按 argv 顺序判定（上游 `mdadm.c:757` 在 `case 'U'` 处读 `c.metadata`，见 30.1） | 靠备份文件搬数据的 reshape 续做场景需要断电用例 |
 | ~~`--prefer=<子串>` 的显示名选择~~ | **已关闭**（本轮，见第 29 节）：`map_dev_preferred()`（`lib.c:276`）按 preferred 桶（`/dev/md/` 前缀或 `strstr(name,"/值/")`）取最短、命中不了回落 regular 最短的语义，已接进 `--detail`（含 `--brief`/`-v`/`--scan`）、`--query`、`--monitor`；VM g174 T1–T7 两侧逐字全等 | — |
 | 减少 `raid-devices` 的收缩 reshape | 明确拒绝，parity 唯一保留的 `PARITY-GROW-SHRINK` | 需要新的关键区备份/回滚语义与断电用例 |
 | 0.90 阵列的加盘（`--manage --add` 与 `--incremental` 备盘） | 读侧逐字全等（候选 `--examine` 能吃上游写的 0.90 盘），写侧只认 1.x 超级块样本，因此报“没有可用的 1.2 持久超级块”退 1；parity 登记 `PARITY-MANAGE-090`（`inodom-90`/`manage-add090`），域门由 `inodom-90-domain` 逐字钉住，见第 27 节 | 出现真需要 `add_to_super0` 写侧的场景（多盘扩容、故障盘替位），且已有断电与事件序用例 |
@@ -295,7 +295,7 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 | 选项 / 能力 | 上游依据 | 候选站点 | 拒绝理由 |
 |---|---|---|---|
 | `--nodes=<n>` 的**集群运行时**（DLM/CSM 锁） | `Cluster.c` 锁管 + `mdadm.c` 的 OPT_nodes | `native.rs` 的 `write_bitmap1`/`is_bitmap_dirty`（已落盘格式，见第 28 节）；真正的锁在位图数据区，单机 loop 无法模拟 | cluster 位图的**磁盘格式**（逐槽写、`--update=nodes`/`home-cluster`、空间门、读侧 Cluster Name）本轮已关闭（第 28 节）；仍不做的只是跨节点 DLM/CSM 加锁本身 |
-| `--update` 用于 grow/create 等不写超级块的模式 | `mdadm.c` 的模式门（`O(ASSEMBLE)`/`O(MANAGE)` 之外） | `cli.rs` 的 `validate_update()`（对齐 `mdadm.c:768-786`） | 上游在 assemble/incremental 与 manage 的 `--re-add` 三支改写超级块；候选同此——MANAGE 的 `--re-add --update` 只认 `devicesize`/`bbl`/`no-bbl`/`force-no-bbl` 四值（本轮关闭，见第 29 节），`--update` 配 `--add` 或非 re-add 退 1；grow/create 等模式仍按模式门拒绝，不伪装成 grow 能做的事 |
+| `--update` 用于 grow/create 等不写超级块的模式 | `mdadm.c` 的模式门（`O(ASSEMBLE)`/`O(MANAGE)` 之外） | `cli.rs` 的 `validate_update()`（对齐 `mdadm.c:768-786`） | 上游在 assemble/incremental 与 manage 的 `--re-add` 三支改写超级块；候选同此——MANAGE 的 `--re-add --update` 只认 `devicesize`/`bbl`/`no-bbl`/`force-no-bbl` 四值（本轮关闭，见第 29 节），`--update` 配 `--add` 或非 re-add 退 1；grow/create 等模式仍按模式门拒绝，不伪装成 grow 能做的事。`--update=byteorder` 与 `--metadata` 的互斥按 argv 顺序判定（见 30.1） |
 | `--path` + `--incremental --fail` | `Incremental.c` 的 subarray/path 用法 | `cli.rs:931-976` | 候选不做 container 子阵列增量装配 |
 | `--consistency-policy` + `--create` | `Create.c`（仅 external/imsm 生效） | `cli.rs:931-976` | 不声称支持 external 元数据 |
 | `--write-journal`、`--add-journal` | `Create.c`/`Manage.c` 的 journal disk 与 `mdopen.c` 的 devname 门 | `cli.rs:931-976` | 日志盘需内核 `journal/dev` 属性链，无真机验证 |
@@ -2049,3 +2049,28 @@ parity harness 新增 `clu_craft`（按 stride 复制头 + 填数据区到全槽
 - **loop 上的 EBUSY 绕法**：真机上 re-add 会 `dev_open(O_RDWR)` 被内核持有的成员挡住；用
   `--assemble --run --force <单盘>` 只挂 loops[1]、让 kernel 不持 loops[0]，re-add 才落到
   `update_super`+`store_super` 支。
+
+## 30. `--update=byteorder` 与 `--metadata` 的 argv 顺序依赖（VM g177）
+
+本轮以 parity-v60（671 例）为起点重扫上游 `mdadm.c` 的模式派发树与 `cli.rs validate_*` 拒收面，
+并把 `--test`、`--export`、`--examine-bitmap`/`--examine-badblocks` 各模式边界、`--update` 全部子值与
+`--scan` 组合在 VM 上两侧对拼了一轮矩阵（`.state/vm-g177.sh`）。绝大多数逐字全等；确认的真缺口是
+上游 getopt 单遍循环的“处理时刻”语义与候选“先收集再判定”的两遍式不一致，本轮先处理 `--update=byteorder` 与 `--metadata` 的一支。
+
+### 30.1 `--update=byteorder` × `--metadata`：互斥是 argv 顺序相关的
+
+上游 mdadm.c:757 的 `case 'U'` 里写的是 `if (…== UOPT_BYTEORDER && c.metadata)`，而 `c.metadata` 只在
+getopt 单遍循环里 `--metadata`/`-e` 令牌已先于本条 `-U byteorder` 被解析时才置位。于是同一条命令
+换个选项顺序，上游结果不同（两侧实测，构件 `79054e12…`）：
+
+| argv | 上游/候选（root） | 上游/候选（非 root） |
+|---|---|---|
+| `--assemble --metadata=1.2 --update=byteorder /dev/md0` | rc=2 `must not set metadata type with --update=byteorder.` | 同左（parse 早于 super-user 门，uid 一致） |
+| `--assemble --update=byteorder --metadata=1.2 /dev/md0` | rc=1 `/dev/md0 not identified in config file.` | rc=1 `must be super-user to perform this action` |
+
+候选原本用 `self.option("--metadata").is_some()` 做互斥判定，是顺序无关的两遍式：第二种顺序会抢在
+运行期之前退 2。修法：`cli.rs` 新增 `metadata_precedes_update()`，用 `first_option_index` 比较 argv 中
+`--metadata`/`-e` 令牌与本条 `--update`/`-U` 令牌的下标，只在 metadata 严格在前时才报错；`validate_update`
+的 byteorder 分支改调该函数。纯 parse 层改动，root/非 root 两条链逐字对齐上游（表里两行均 SAME）。
+`--detail`/`--examine`/`--build` 因 misc 模式门与 build 模式门先于 byteorder 判定短路，与顺序无关，未变。
+

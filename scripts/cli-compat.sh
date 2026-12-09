@@ -386,7 +386,9 @@ expect_status "build 接受 level raid10" 1 --build /dev/md9 --level=raid10 /dev
 # mdadm.c:723-786 的 -U 完全在 getopt 循环里处理：重复赋值（退 2，首值用 map_num 的名字）
 # → misc 必须有 subarray → map_name 认不出来就“无换行的 pr_err + 清单 + 退 2”，help/?
 # 落到同一个 fallthrough 但写 stdout 退 0（ReadMe.c:666 每 5 个换行、收尾 \r）→ byteorder
-# 不得与 --metadata 同用。UpdateSubarray 把可用值裁到前 5 个；Manage 的 -U 是另一个 case，
+# 不得与“已在 argv 里先出现的”--metadata 同用（上游 case 'U' 读 c.metadata，只在 `-e`/`--metadata`
+# 令牌先于本条 `-U` 被解析时才置位，所以互斥是 argv 顺序相关的，见 g177 两侧实测）。UpdateSubarray
+# 把可用值裁到前 5 个；Manage 的 -U 是另一个 case，
 # 只允许配 --re-add（退 1）且越白名单是一句固定文案（退 2）。
 expect_case "update 合法清单" 0 stdout "Valid --update options are:" --assemble --update=? /dev/md0
 expect_case "update 取值非法" 2 stderr "'--update=bogus' is invalid update option" --assemble --update=bogus /dev/md0
@@ -395,7 +397,11 @@ expect_case "update 模式门" 2 stderr ":option --update not valid in create mo
 expect_case "update grow 模式门" 2 stderr ":option --update not valid in grow mode" --grow /dev/md9 --update=uuid
 expect_case "misc 模式只能改子阵列" 2 stderr "Only subarrays can be updated in misc mode" --detail /dev/md0 --update=uuid
 expect_case "kill-subarray 算有 subarray" 1 stderr "暂不支持选项 --update" --detail /dev/md0 --kill-subarray=1.0 --update=uuid
-expect_case "byteorder 不得带 metadata" 2 stderr "must not set metadata type with --update=byteorder." --assemble /dev/md0 --update=byteorder --metadata=1.2
+expect_case "byteorder 不得带先出现的 metadata" 2 stderr "must not set metadata type with --update=byteorder." --assemble /dev/md0 --metadata=1.2 --update=byteorder
+# byteorder 令牌在前时上游 case 'U' 处 c.metadata 仍为 0，不报错、放行到运行期（退 1）；
+# 该放行文案按 uid 而异（非 root “must be super-user”、root “not identified in config file”），
+# 故只钉退出码，逐字比对交给 root 环境下的 mdadm-parity 用例。
+expect_status "byteorder 在 metadata 之前则放行到运行期" 1 --assemble /dev/md0 --update=byteorder --metadata=1.2
 expect_case "subarray 清单裁到 5 项" 2 stderr "'--update=bbl' is invalid update-subarray option" --detail /dev/md0 --update-subarray=1.0 --update=bbl
 expect_case "manage 的 update 要配 re-add" 1 stderr "--update in Manage mode only allowed with --re-add." --manage --update=devicesize /dev/md0
 expect_case "re-add 的 update 白名单" 2 stderr "only 'devicesize', 'bbl', 'no-bbl', and 'force-no-bbl' can be updated with --re-add" --manage --re-add --update=bogus /dev/md0

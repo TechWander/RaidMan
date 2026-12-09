@@ -231,6 +231,7 @@ raidman: 提示：native 后端要写 sysfs 并发 ioctl，请用 sudo 或以 ro
 | v56 | **574** | 0 | 1 | 0 | 交付构件（`7d8c3ac8…`）：`quiet-manage-fail` 改按 `-idle` 快照判定后归零（v55 是在 harness 定稿前启的，已作废重跑） |
 | v57–v59 | 620 | 0 | 3 | 0 | POLICY 域匹配（25–26 节）与集群位图磁盘格式（27–28 节）批次；`inodom-90`/`manage-add090` 定为 `PARITY-MANAGE-090`，用例集 574 → **623** |
 | v60 | **668** | 0 | 3 | 0 | `--prefer`（29 节 `map_dev_preferred`）与 MANAGE `--re-add --update=devicesize/bbl/no-bbl/force-no-bbl`（29 节）落码；623 → **671** 例（+48）；harness 四处确定性/覆盖修正（见 8.2）后 0 FAIL |
+| v61 | **670** | 0 | 3 | 0 | 第 30 节两支：`--update=byteorder` 与 `--metadata` 的 argv 顺序依赖（mdadm.c:757 `case 'U'` 读 `c.metadata`）、`--assemble --scan` 下 super-user 门（1366）先于 scan 门（1458）；671 → **673** 例（+2 `assemble-byteorder-*`），构件 `79054e12…` |
 
 v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点创建、`udev_is_available()` 判定
 （udev.c:42，含 `MDADM_NO_UDEV`）与超级块 `name` 字段优先取名都已落码，`assemble-scan`、
@@ -335,18 +336,18 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 组件容量变更（`Component size change is not supported for RAID0`），候选在同一位置拒绝。因此
 候选已覆盖 `restripe.c` 在 mdadm 路径上的职责，无需引入独立 restripe 实现。
 
-## 8. 最终验证基线（2026-12-08）
+## 8. 最终验证基线（2026-12-09）
 
-构件：`target/release/raidman-mdadm` md5 `e93abc398b2d30a087674a53d462d9f1` /
-sha256 `f26592dcf7daa49d8d6100de897e2b27c356a48b8938ec3f8ca49070276b3f13`；
-`target/release/raidman` md5 `af5c6175e8f7028282236fcaddbf1e90` /
-sha256 `ce7bd879ff9bce292f35e35fe78a3a5ed0b1ea0f5a8e7fd5aff9ef53e0907675`。
-本批全量 parity-v60 与 g174–g176 取证跑的就是这两个文件（VM
-`/tmp/raidman-vm-test/target/release/raidman-mdadm`，部署后 md5 回校一致为 `e93abc39…`）；上一基线
-构件是 `04ebdad3…`，本批在其上落第 29 节的 `--prefer` 与 MANAGE `--re-add --update` 两支 release
-代码后重编译得到 `e93abc39…`（`cargo build --workspace --release` 可复现）。bench-v23 的样本仍是
-`04ebdad3…` 所测：`--prefer` 默认关闭、`map_dev_preferred` 的偏好桶只是按设备数级的字符串比较，
-re-add 两支也不在 bench 的任何热点循环里，故 bench 场景行为等价、下表计数原样沿用。
+构件：`target/release/raidman-mdadm` md5 `79054e12d0cf590d2f46fb04a0ce9810` /
+sha256 `c5cf8e201d721c9df3e697be1af28b147380429c662f09885ae665d01a3bd82e`；
+`target/release/raidman` md5 `62a2d49ab0d75e0c8fbc6d32b4f3ea90` /
+sha256 `dd5fe96d2ac88b4d61a7f51b44e9d92bac6e399de7474cf7d6131eade9e5cad1`。
+本批全量 parity-v61 与 g177 取证跑的就是这两个文件（VM
+`/tmp/raidman-vm-test/target/release/raidman-mdadm`，部署后 md5 回校一致为 `79054e12…`）；上一基线
+构件是 `e93abc39…`（第 29 节 `--prefer`/`--re-add --update`），本批在其上落第 30 节的 `--update=byteorder`
+argv 顺序判定与 `--assemble --scan` super-user 门序两支后重编译得到 `79054e12…`（`cargo build --workspace
+--release` 可复现）。bench-v23 的样本仍是更早构件所测：本批两支都只改解析期的门序判定（`first_option_index`
+扫一遍 argv），不在 bench 任何热点循环里，故 bench 场景行为等价、下表计数原样沿用。
 上一版基线记的是 parity-v51（构件 `a19bee86…`）与 bench-v22。`a19bee86…` 之后落的是 reshape
 批次（第 24 节）与 POLICY/集群位图批次（第 25–28 节）：`Grow_restart` 的盘尾备份还原扫描与失败汇总两行、`start_array` 的
 `Need a backup file` 门（含 revert 补句）、`--update=revert-reshape` 两支（含 `delta_disks` 的
@@ -355,19 +356,18 @@ re-add 两支也不在 bench 的任何热点循环里，故 bench 场景行为�
 修正与新用例族（`res-*` 19、`incres-*` 5、`clu-*` 20、`flo-*` 9 等）。用例集从 **551** 涨到
 **623**（+72）；本批第 29 节再加 `--prefer`（`prefer-*` 6 例）与 MANAGE `--re-add --update` 四值
 （`readd-devicesize-*`／`readd-bbl-*`／`readd-nobbl-*`／`readd-forcenobbl-*`／`readd-force-active-*`
-族共 42 例），用例集到 **671**（+48，仍未删旧例）。
+族共 42 例），用例集到 **671**（+48，仍未删旧例）；本批第 30 节再加 `assemble-byteorder-first`／`assemble-byteorder-meta-first` 2 例，用例集到 **673**。
 
-- 全量门禁：`./scripts/test-all.sh` 退出码 **0**（日志 `.state/test-all-v9.log`）——
-  `cargo fmt --all -- --check` 干净 → `cargo test --workspace --all-targets` **302 passed（core）+
+- 全量门禁：`./scripts/test-all.sh` 退出码 **0**（日志 `.state/test-all-v10.log`）——
+  `cargo fmt --all -- --check` 干净 → `cargo test --workspace --all-targets` **303 passed（core）+
   6 passed（server）**、**零告警** → 前端 typecheck/vitest（6 文件 19 例）/build →
-  `cargo build --workspace --release`（**零告警**）→ `scripts/cli-compat.sh` **204 项**
-  （本批非 root 与 VM root 各跑一遍，同为 204）+ `scripts/cli-hints.sh` **4 项** → API E2E
+  `cargo build --workspace --release`（**零告警**）→ `scripts/cli-compat.sh` **206 项**
+  （本批非 root 与 VM root 各跑一遍，同为 206）+ `scripts/cli-hints.sh` **4 项** → API E2E
   **45 项检查**。
-- parity 全量（VM，同机上游 4.3）：**671 案例 = 668 逐字节/语义一致 + 3 KNOWN + 0 FAIL + 0 未分类
-  格式差异**（KNOWN 仍是 `grow-shrink`／`inodom-90`／`manage-add090`），产物 `.state/parity-v60.txt`、
-  `.state/parity-v60/report.md`（三个 diff 文件正对应这 3 例）。`force-r6d-run.recovery` 两侧仍都是
-  `yes`（第 22 节）。本批把 `readd-bbl`/`readd-nobbl` 的盘上超级块与 `--prefer` 显示名纳入严格比较
-  （见 8.2 与第 29 节）。
+- parity 全量（VM，同机上游 4.3）：**673 案例 = 670 逐字节/语义一致 + 3 KNOWN + 0 FAIL + 0 未分类
+  格式差异**（KNOWN 仍是 `grow-shrink`／`inodom-90`／`manage-add090`），产物 `.state/parity-v61.txt`、
+  `.state/parity-v61/report.md`（三个 diff 文件正对应这 3 例）。`force-r6d-run.recovery` 两侧仍都是
+  `yes`（第 22 节）。本批新增两支 `--update=byteorder` argv 顺序用例纳入严格比较（见第 30 节）。
 - 效率对比（同机、同 loop、热缓存、同轮交替 A/B、**每场景 15 轮**取中位数，CSV
   `.state/bench-v23.csv`，300 个样本、`rc!=0` 为 0）：
 

@@ -682,10 +682,12 @@ fn native_dispatch(args: &[String]) -> Result<CommandOutput> {
     // mdadm.c:1458-1466 + scan_assemble 的 1712-1720：--scan 且没给设备时这四道门都在
     // 模式入口、先于任何装配动作。上游对 --update 根本没有“不支持”一说，所以候选
     // 要走在 validate() 的未实现选项门之前，否则 `--assemble --scan -U name` 会错报
-    // 成 不支持 而不是 --update not meaningful。
+    // 成 不支持 而不是 --update not meaningful。但 mdadm.c:1366 的 super-user 门排在 1458
+    // 之前，所以非 root 必须先由 validate() 报 “must be super-user”，这里要让位。
     if command.mode == Some(Mode::Assemble)
         && command.is_flag("--scan")
         && command.devices.is_empty()
+        && !command.super_user_denied()
     {
         if let Some(stderr) = scan_assemble_precheck(&command) {
             return Err(RaidError::Command { code: 1, stderr });

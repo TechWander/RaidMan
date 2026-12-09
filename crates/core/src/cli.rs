@@ -1216,6 +1216,15 @@ impl MdCommand {
         }
     }
 
+    /// mdadm.c:1366-1371 的 super-user 门是否会在本命令上进模式前把非 root 拦下。
+    /// `native_dispatch` 里的 `--scan` 前置门（mdadm.c:1458-1466）必须排在它之后，
+    /// 所以非 root 的 `--assemble --scan --update=...` 要先报 “must be super-user”
+    /// 而不是 “--update not meaningful with a --scan assembly.”（VM g177 两侧实测：
+    /// root 两侧都是 scan 门那一句，非 root 上游报 super-user）。
+    pub(crate) fn super_user_denied(&self) -> bool {
+        effective_euid() != 0 && !self.permits_non_root()
+    }
+
     /// mdadm.c:1345-1392 的集群门，紧跟在 devname 之后。非集群主机上
     /// conf_get_homecluster() 与 get_cluster_name() 都会失败，只能报集群名那一句；
     /// 只有 CREATE 会在其后拿 dlm 锁（util.c:137 的 dlm_funs_ready()）。

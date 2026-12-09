@@ -402,6 +402,9 @@ expect_case "byteorder 不得带先出现的 metadata" 2 stderr "must not set me
 # 该放行文案按 uid 而异（非 root “must be super-user”、root “not identified in config file”），
 # 故只钉退出码，逐字比对交给 root 环境下的 mdadm-parity 用例。
 expect_status "byteorder 在 metadata 之前则放行到运行期" 1 --assemble /dev/md0 --update=byteorder --metadata=1.2
+# mdadm.c:1366 的 super-user 门排在 1458 的 --scan 门之前，所以非 root 的 --assemble --scan
+# --update 先报 super-user（expect_gate_case 非 root 那一路校门本身），root 校真值 scan 门。
+expect_gate_case "assemble scan 的 update 门排在 super-user 之后" 1 stderr "--update not meaningful with a --scan assembly." --assemble --scan --update=name
 expect_case "subarray 清单裁到 5 项" 2 stderr "'--update=bbl' is invalid update-subarray option" --detail /dev/md0 --update-subarray=1.0 --update=bbl
 expect_case "manage 的 update 要配 re-add" 1 stderr "--update in Manage mode only allowed with --re-add." --manage --update=devicesize /dev/md0
 expect_case "re-add 的 update 白名单" 2 stderr "only 'devicesize', 'bbl', 'no-bbl', and 'force-no-bbl' can be updated with --re-add" --manage --re-add --update=bogus /dev/md0

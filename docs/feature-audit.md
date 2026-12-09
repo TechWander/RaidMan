@@ -319,6 +319,7 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 | `AUTO` 行策略子系统 | `config.c:783`/`1032`、`conf_test_metadata()`（`config.c:1165`）；`policy.c:425` `disk_policy()`、`593`/`602` 的 action allows | **AUTO 已关闭**：`superblock.rs` 的 `conf_test_metadata()` 已接进 `--assemble --scan`（`scan_assemble()`）与 `--incremental`（`incremental_assemble()`）两道门，`parse_auto` 的语法错误也在解析期退 2。**POLICY 行拆成两半**：生产端（`policyline()` 解析 + `--udev-rules` 规则生成）已关闭，见第 12 节；消费端的 **`auto=` 一支本轮已关闭**（`disk_paths()`/`disk_type()`/`pol_match()`/`pol_new()` 归一 → 与 AUTO 行同一份清单喂 `conf_test_metadata`），见第 13 节。**`action=`/`domain=` 两支本轮已关闭**：`policy_action_allows()`（`mdadm.h:1437` 起）被 `Incremental.c:593`/`602`、`Assemble.c:587`、`util.c:2139` 用作 re-add/force-spare 门，`devid_policy()` 的域被 `Monitor.c:1089` 用作迁移判据（见 9.2、11.1）；整条链**不依赖 libudev**。落码面（单轮扫掠 `policy_for_rules()`、五个消费端、`--path` 饼干、array_try_spare 门序与浮动 spare）与真值表见第 25 节；仅集群面的域消费（需真 dlm/corosync）仍不在范围 |
 | `udev_block()` / `udev_unblock()` 的 `/run/mdadm/creating-<devnm>` | `udev.c:165`/`188`（**无 libudev 依赖**，只是一个 `O_CREAT\|O_RDWR, 0600` 的锁文件）；调用点 `mdopen.c:339`/`348`/`372`，配对 `Create.c:1032`/`1325`/`1331` | **已关闭**：`native.rs:6464-6520` 单槽语义与三处删除点都已复刻，parity 的 `snapshot_creating()` 把它拍成可比文件；`mdopen.c:173` 的“udev 不在位时 block_udev 归零”也在内 |
 | `udev_wait_for_events()` | `udev.c:123`，调用点 `Monitor.c:364` | 不做：需 libudev；上游 `NO_LIBUDEV` 下自己也只是 `sleep` |
+| `--assemble --scan` 与 super-user 门的先后 | `mdadm.c:1366-1371` 的 euid 门在 1458-1466 的 `--update`/`--backup_file` scan 门之前 | **已关闭**（本轮，见 30.2）：`native_dispatch` 的 scan 预检门曾抢在 `validate()` 之前，非 root 下会先报 “not meaningful with a --scan assembly.” 而不是 “must be super-user”；现用 `cli.rs` 新增的 `super_user_denied()` 把预检门限定为只在 super-user 门能过（root）时才进，root 路径逐字节不变 |
 
 ### 7.3 不链进 mdadm 的上游程序（不属于兼容入口范围）
 
@@ -2050,12 +2051,12 @@ parity harness 新增 `clu_craft`（按 stride 复制头 + 填数据区到全槽
   `--assemble --run --force <单盘>` 只挂 loops[1]、让 kernel 不持 loops[0]，re-add 才落到
   `update_super`+`store_super` 支。
 
-## 30. `--update=byteorder` 与 `--metadata` 的 argv 顺序依赖（VM g177）
+## 30. `--update=byteorder` 的 argv 顺序依赖与 `--assemble --scan` 的 super-user 门序（VM g177）
 
 本轮以 parity-v60（671 例）为起点重扫上游 `mdadm.c` 的模式派发树与 `cli.rs validate_*` 拒收面，
 并把 `--test`、`--export`、`--examine-bitmap`/`--examine-badblocks` 各模式边界、`--update` 全部子值与
-`--scan` 组合在 VM 上两侧对拼了一轮矩阵（`.state/vm-g177.sh`）。绝大多数逐字全等；确认的真缺口是
-上游 getopt 单遍循环的“处理时刻”语义与候选“先收集再判定”的两遍式不一致，本轮先处理 `--update=byteorder` 与 `--metadata` 的一支。
+`--scan` 组合在 VM 上两侧对拼了一轮矩阵（`.state/vm-g177.sh`）。绝大多数逐字全等；确认的真缺口只有
+两支，都是上游 getopt 单遍循环的“处理时刻”语义，与候选“先收集再判定”的两遍式不一致。
 
 ### 30.1 `--update=byteorder` × `--metadata`：互斥是 argv 顺序相关的
 
@@ -2073,4 +2074,32 @@ getopt 单遍循环里 `--metadata`/`-e` 令牌已先于本条 `-U byteorder` �
 `--metadata`/`-e` 令牌与本条 `--update`/`-U` 令牌的下标，只在 metadata 严格在前时才报错；`validate_update`
 的 byteorder 分支改调该函数。纯 parse 层改动，root/非 root 两条链逐字对齐上游（表里两行均 SAME）。
 `--detail`/`--examine`/`--build` 因 misc 模式门与 build 模式门先于 byteorder 判定短路，与顺序无关，未变。
+
+### 30.2 `--assemble --scan`：super-user 门（mdadm.c:1366）先于 scan 门（1458）
+
+`native_dispatch` 把 `--scan` 的四道前置门（`--update`/`--backup_file` 的 “not meaningful with a
+--scan assembly”，对应 mdadm.c:1458-1466 + `scan_assemble()` 1712-1720）排在 `command.validate()`
+之前（native.rs:690），本是为了抢在候选自己的“暂不支持 `--update`”门前面。但 mdadm.c:1366-1371 的
+super-user 门在 1458 之前，而它随 `validate()` 一起被后置了 → 非 root 下 `--assemble --scan --update=name`
+会先报 scan 门那一句，上游却是 “must be super-user”（两侧都退 1，仅文案次序颠倒）。root 下
+super-user 门是空操作，两侧都是 scan 门那一句 → 全量 parity（root）看不到这支差异，只在全量
+跑前的 root/非 root 手工对拼里暴露。
+
+修法：`cli.rs` 新增 `super_user_denied()`（`effective_euid()!=0 && !permits_non_root()`），`native_dispatch`
+的 scan 预检门加 `&& !command.super_user_denied()`——非 root 的 `--assemble --scan` 不再进预检，改由
+`validate()` 的 super-user 门先报；root 路径逐字节不变（parity 权威门禁无影响）。契约面用
+`cli-compat.sh` 的 `expect_gate_case`（非 root 校 “must be super-user”、root 校 scan 门真值）与新增
+`expect_status` 钉住；parity 侧 `assemble-byteorder-first`／`assemble-byteorder-meta-first` 两支（root）
+把顺序相关的两条链纳入逐字比较，均 PASS。
+
+### 30.3 扫描面未命中的项（登记为“已核、无缺口”）
+
+- `--test`：`--detail`(4)/`--examine`(1)/`--manage`(1)/`--incremental`(2)/create/build/assemble/grow(2) 各模式
+  退出码与文案两侧全等（多为既有 `PARITY-MANAGE-TEST`/`PARITY-TEST-EXTENSION` 已闭）。
+- `--export`：`--examine`/`--detail`/`--query`/`--incremental` 在各模式下的形状两侧全等；`-X` 与
+  `--examine --export` 不是同一条路（前者是 examine-bitmap 模式，退 2），两侧一致。
+- `--examine-bitmap`/`--examine-badblocks`：super0 无 badblocks 回调、O_DIRECT 打开、`--scan`/`--brief`
+  边界此前已按上游落码，本轮未发现新差异。
+- 其余 `--update` 子值与 `--scan` 组合（`name`/`uuid`/`super-minor`/`resync`/`devicesize`/`revert-reshape`/
+  `metadata` 配 `--scan`）两侧均为 rc=1 的 “--update not meaningful with a --scan assembly.”，无差异。
 

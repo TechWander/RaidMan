@@ -5698,6 +5698,34 @@ fn node_permissions() -> Option<(i32, i32, u32)> {
     })
 }
 
+/// Create.c:747-788：默认元数据（既没给 `-e/--metadata` 也没落 createinfo）时，上游按
+/// superlist 顺序（super0→super1→ddf→imsm→…）逐个 validate_geometry 猜一份元数据。成员
+/// 盘被在役阵列独占时（Create.c:728 的普通 open 已过，这里 `O_RDONLY|O_EXCL` 才 EBUSY），
+/// super0 不认领 "default" 静默跳过，super1.x / ddf / imsm 三支各打一条占用提示，最后才落
+/// 到 Create.c:780 的兜底 open 报 “cannot open” 退 2。三支的 verbose 门都是 Create.c:764 传
+/// 进去的 `c->verbose > 0`（super-intel 的 pr_vrb 用同一形参），所以缺 `-v` 时这三行都不出。
+fn default_metadata_probe_notes(spelling: &str, error: &std::io::Error, verbose: bool) -> String {
+    if !verbose {
+        return String::new();
+    }
+    let text = os_error_text(error);
+    // super1.c:2865-2869：validate_geometry1 的 `O_RDONLY|O_EXCL` 打不开，strerror(errno)。
+    let mut notes = format!("mdadm: super1.x cannot open {spelling}: {text}\n");
+    if error.raw_os_error() == Some(libc::EBUSY) {
+        // errno==EBUSY：ddf（super-ddf.c:3375 普通 open 成功、3387 open_container 失败）与
+        // imsm（super-intel.c:7823 同形、7841 open_container 失败）都按“容器打不开”报，
+        // ddf 取 strerror(EBUSY)（与 text 同），imsm 打固定串 “It is busy”。
+        notes.push_str(&format!("mdadm: ddf: Cannot use {spelling}: {text}\n"));
+        notes.push_str(&format!("mdadm: Cannot use {spelling}: It is busy\n"));
+    } else {
+        // errno!=EBUSY：ddf 在 super-ddf.c:3377 的 `errno != EBUSY` 门上直接打 “Cannot
+        // open”，imsm 在 super-intel.c:7825 的 `errno == EBUSY` 重试后 !valid 打 “Cannot open”。
+        notes.push_str(&format!("mdadm: ddf: Cannot open {spelling}: {text}\n"));
+        notes.push_str(&format!("mdadm: Cannot open {spelling}: {text}\n"));
+    }
+    notes
+}
+
 fn create(command: &MdCommand) -> Result<CommandOutput> {
     // 上游把 create/build 的命令行设备名原样交给 create_mddev()（Create.c:1018），不做
     // /dev 归一：“home” 走 mdopen.c:219 的相对名分支，“/dev/md/home” 走 :196，
@@ -5916,9 +5944,13 @@ fn create(command: &MdCommand) -> Result<CommandOutput> {
                         .get_or_insert_with(|| format!("mdadm: Cannot open {value}: {text}\n"));
                     (fallback, None)
                 } else if metadata_defaulted {
+                    // Create.c:779-784：默认元数据整条 superlist 都没猜中，兜底 open 还是
+                    // EBUSY，报 “cannot open” 退 2；退之前三支 handler 的占用提示要按
+                    // `c->verbose > 0` 先排在 stderr 里。
+                    let notes = default_metadata_probe_notes(value, &error, verbosity(command) > 0);
                     return Err(RaidError::Command {
                         code: 2,
-                        stderr: format!("mdadm: cannot open {value}: {text}\n"),
+                        stderr: format!("{notes}mdadm: cannot open {value}: {text}\n"),
                     });
                 } else {
                     (fallback, Some(text))
@@ -28952,5 +28984,29 @@ mod tests {
         assert_eq!(scan.exit_code, 0);
         assert!(scan.stdout.is_empty(), "stdout={:?}", scan.stdout);
         assert!(scan.stderr.is_empty(), "stderr={:?}", scan.stderr);
+    }
+
+    #[test]
+    fn default_metadata_probe_notes_gate_and_branch() {
+        // Create.c:764 把 `c->verbose > 0` 作为形参传给三支 validate_geometry，所以缺
+        // -v（verbose=false）时三支提示全不产出，只剩 Create.c:782 的兜底 “cannot open”。
+        let busy = std::io::Error::from_raw_os_error(libc::EBUSY);
+        assert!(default_metadata_probe_notes("/dev/loop0", &busy, false).is_empty());
+        let notes = default_metadata_probe_notes("/dev/loop0", &busy, true);
+        assert_eq!(
+            notes,
+            "mdadm: super1.x cannot open /dev/loop0: Device or resource busy\n\
+             mdadm: ddf: Cannot use /dev/loop0: Device or resource busy\n\
+             mdadm: Cannot use /dev/loop0: It is busy\n"
+        );
+        // errno!=EBUSY（这里拿 EINVAL）：ddf/imsm 改打 “Cannot open {dev}: {strerror}”，
+        // 文本与 super1 同一份，只有 super1 的 “cannot open” 大小写不同。
+        let einval = std::io::Error::from_raw_os_error(libc::EINVAL);
+        assert_eq!(
+            default_metadata_probe_notes("/dev/loop0", &einval, true),
+            "mdadm: super1.x cannot open /dev/loop0: Invalid argument\n\
+             mdadm: ddf: Cannot open /dev/loop0: Invalid argument\n\
+             mdadm: Cannot open /dev/loop0: Invalid argument\n"
+        );
     }
 }

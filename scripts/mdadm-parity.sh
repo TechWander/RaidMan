@@ -1286,6 +1286,23 @@ run_suite() {
   stop_array create-force-stop
   reset_members
 
+  # 🔍-A / g178-B1 后半：成员盘被在役阵列独占时，默认元数据（不给 -e/--metadata）的
+  # --create 要先跑完 Create.c:747-788 的 superlist 探测（super0 不认领 default，
+  # super1.x / ddf / imsm 各打一行占用提示），才落到 Create.c:780 的兜底 open
+  # 报 “cannot open” 退 2。三支提示的 verbose 门是 Create.c:764 传的 `c->verbose > 0`，
+  # 所以缺 -v 只有兜底那句、-v 多三行。用上游建一台跑着的 raid1 把 loops[0] 占成
+  # busy（同 inc_setup 的造盘口径，两侧起点一致），目标用不会命中的 /dev/md7（失败排在
+  # create_mddev 之前，目标名不会被碰）。
+  "$MDADM_BIN" --create "$ARRAY" --level raid1 --raid-devices 2 --metadata 1.2 \
+    --size 64M --assume-clean --run "${loops[0]}" "${loops[1]}" >/dev/null 2>&1
+  wait_idle "$ARRAY"
+  capture create-busy-quiet "$ARRAY" --create /dev/md7 --level raid1 --raid-devices 2 \
+    --run --force "${loops[0]}" "${loops[2]}"
+  capture create-busy-verbose "$ARRAY" --create /dev/md7 --level raid1 --raid-devices 2 \
+    --run --force --verbose "${loops[0]}" "${loops[2]}"
+  stop_array create-busy-holder
+  reset_members
+
   # udev 阻塞文件的三个可观察分支：建阵成功会删（Create.c:1325）、--build 根本不建
   # （Build.c:78 传 block_udev=0）、目标节点上已有在跑的阵列时走 abort_locked 不删
   # （Create.c:1040）。

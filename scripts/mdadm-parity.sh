@@ -619,6 +619,212 @@ with open(output, 'w', encoding='utf-8') as stream:
 PY
 }
 
+# 0.90 超级块不在 1.x 那个固定 4KiB 处，而在盘尾保留区（super0.c:869-919 store_super0 用
+# MD_NEW_SIZE_SECTORS 算出来的落点），save_super 那套读法根本看不到它。这里按 BLKGETSIZE64
+# 重算尾部起点，读整块 4096 字节，输出成与 save_super 同形状的 JSON：四个计数、27 项盘表、
+# this_disk 与 util.c:782 calc_csum 的复核位。盘表里的 major/minor 折成“在本用例设备表里的
+# 第几台”，因为 loop 编号随机器状态漂移，而“这一槽指向谁”才是要钉的语义。
+# 必须 O_DIRECT：内核 md_update_sb() 回写 0.90 超级块用的是自己分配的 page 走 sync_page_io，
+# 不经过块设备页缓存，缓冲读会一直停在第一次读进来的那份旧字节。VM g181 三轮实测：冻住阵列
+# 后缓冲读到的 L0 恒为 nr_disks=1，同一时刻 O_DIRECT 读到的是内核改过的 nr_disks=2/3；g180
+# 的 D 场景一度因此被误判成两侧分叉。上游 load_super0 的 fd 同样来自 dev_open()（
+# util.c:1076-1111，恒加 O_DIRECT），这么读才是和上游同一取道。
+# 下面的稳态等待与 wait_super_events 同理：ADD_NEW_DISK 返回后内核自己还要再写几轮。
+save_super0() {
+  local case_name="$1"
+  shift
+  python3 - "$CURRENT_DIR/$case_name.super" "$@" <<'PY'
+import fcntl
+import json
+import mmap
+import os
+import struct
+import sys
+import time
+
+BLKGETSIZE64 = 0x80081272
+MAGIC = 0xA92B4EFC
+MD_RESERVED_SECTORS = 128
+DISKS_OFFSET = 512
+DISK_BYTES = 128
+DISK_COUNT = 27
+THIS_DISK = 3968
+CSUM_FIELD = 152
+
+
+def super_offset(path):
+    handle = os.open(path, os.O_RDONLY)
+    try:
+        try:
+            size = struct.unpack('<Q', fcntl.ioctl(handle, BLKGETSIZE64, b'\0' * 8))[0]
+        except OSError:
+            # 本套件只喂 /dev/loopN，ioctl 必定可用；这条回退分支是为了能拿普通文件
+            # 验证解析本身（块设备上 lseek(SEEK_END) 同样返回容量，不会改变结果）。
+            size = os.lseek(handle, 0, os.SEEK_END)
+    finally:
+        os.close(handle)
+    sectors = size // 512
+    if sectors < MD_RESERVED_SECTORS:
+        return None
+    return ((sectors & ~(MD_RESERVED_SECTORS - 1)) - MD_RESERVED_SECTORS) * 512
+
+
+def read_raw(path, offset, length):
+    # O_DIRECT 要求缓冲区页对齐，载体用匿名 mmap；tmpfs 这类不支持 O_DIRECT 的后备连 open
+    # 都会 EINVAL，所以两处都补了回退（回退那份字节可就不一定是盘上的了，仅用于本地拿普通
+    # 文件验证解析本身）。
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        direct = True
+    except OSError:
+        fd = os.open(path, os.O_RDONLY)
+        direct = False
+    try:
+        if not direct:
+            return os.pread(fd, length, offset)
+        buffer = mmap.mmap(-1, length)
+        try:
+            got = os.preadv(fd, [buffer], offset)
+            if got == length:
+                return bytes(buffer[:got])
+        except OSError:
+            pass
+        finally:
+            buffer.close()
+        return os.pread(fd, length, offset)
+    finally:
+        os.close(fd)
+
+
+def u32(raw, at):
+    return int.from_bytes(raw[at:at + 4], 'little')
+
+
+def dev_number(path):
+    try:
+        rdev = os.stat(path).st_rdev
+    except OSError:
+        return None
+    return (os.major(rdev), os.minor(rdev))
+
+
+def read_one(path, index, slot_of):
+    offset = super_offset(path)
+    if offset is None:
+        return None
+    raw = read_raw(path, offset, 4096)
+    if len(raw) < 4096 or u32(raw, 0) != MAGIC:
+        return None
+    total = 0
+    for position in range(0, 4096, 4):
+        total += 0 if position == CSUM_FIELD else u32(raw, position)
+    disks = []
+    for slot in range(DISK_COUNT):
+        base = DISKS_OFFSET + slot * DISK_BYTES
+        major, minor = u32(raw, base + 4), u32(raw, base + 8)
+        if major == 0 and minor == 0:
+            target = 'empty'
+        else:
+            target = slot_of.get((major, minor), f'external:{minor}')
+        disks.append({
+            'slot': slot,
+            'number': u32(raw, base),
+            'target': target,
+            'raid_disk': u32(raw, base + 12),
+            'state': u32(raw, base + 16),
+        })
+    this_number = (u32(raw, THIS_DISK + 4), u32(raw, THIS_DISK + 8))
+    return {
+        'device': path.rsplit('/', 1)[-1],
+        'index': index,
+        'offset': offset,
+        'magic': hex(u32(raw, 0)),
+        'majver': u32(raw, 4),
+        'minver': u32(raw, 8),
+        'patchver': u32(raw, 12),
+        'ctime': u32(raw, 24),
+        'level': u32(raw, 28),
+        'array_size': u32(raw, 32),
+        'nr_disks': u32(raw, 36),
+        'raid_disks': u32(raw, 40),
+        'md_minor': u32(raw, 44),
+        'not_persistent': u32(raw, 48),
+        'array_uuid': '%08x:%08x:%08x:%08x' % (u32(raw, 20), u32(raw, 52), u32(raw, 56), u32(raw, 60)),
+        'utime': u32(raw, 128),
+        'state': u32(raw, 132),
+        'active_disks': u32(raw, 136),
+        'working_disks': u32(raw, 140),
+        'failed_disks': u32(raw, 144),
+        'spare_disks': u32(raw, 148),
+        'events': u32(raw, 156) | (u32(raw, 160) << 32),
+        'recovery_cp': u32(raw, 172),
+        'reshape_position': int.from_bytes(raw[176:184], 'little'),
+        'new_level': u32(raw, 184),
+        'delta_disks': u32(raw, 188),
+        'new_layout': u32(raw, 192),
+        'new_chunk': u32(raw, 196),
+        'layout': u32(raw, 256),
+        'chunk_size': u32(raw, 260),
+        'disks': disks,
+        'this': {
+            'number': u32(raw, THIS_DISK),
+            # this_disk 就是这台盘自己的描述符（super0.c:853-861 把 disks[number] 拷过来），
+            # 所以它必然落在本用例的设备表里；落在表外就说明候选把样本的 this_disk 原样写给了
+            # 新盘，正是要抓的那类错。
+            'target': ('empty' if this_number == (0, 0) else
+                       slot_of.get(this_number, 'external:%d' % this_number[1])),
+            'self': this_number == dev_number(path),
+            'raid_disk': u32(raw, THIS_DISK + 12),
+            'state': u32(raw, THIS_DISK + 16),
+        },
+        'checksum_valid': (((total & 0xFFFFFFFF) + (total >> 32)) & 0xFFFFFFFF) == u32(raw, CSUM_FIELD),
+    }
+
+
+output = sys.argv[1]
+devices = sys.argv[2:]
+slot_of = {}
+for position, path in enumerate(devices):
+    number = dev_number(path)
+    if number is not None:
+        slot_of[number] = position
+
+
+def fingerprint(path):
+    row = read_one(path, 0, slot_of)
+    if row is None:
+        return None
+    return (row['events'], row['nr_disks'], row['working_disks'], row['failed_disks'],
+            row['spare_disks'], [(d['number'], d['target'], d['raid_disk'], d['state'])
+                                 for d in row['disks']])
+
+
+previous = None
+stable = 0
+time.sleep(0.5)
+for _ in range(40):
+    current = tuple(fingerprint(path) for path in devices)
+    if current == previous:
+        stable += 1
+        if stable >= 3:
+            break
+    else:
+        stable = 0
+    previous = current
+    time.sleep(0.2)
+
+rows = []
+for position, path in enumerate(devices):
+    row = read_one(path, position, slot_of)
+    if row is not None:
+        rows.append(row)
+rows.sort(key=lambda row: row['index'])
+with open(output, 'w', encoding='utf-8') as stream:
+    json.dump(rows, stream, ensure_ascii=False, indent=2, sort_keys=True)
+    stream.write('\n')
+PY
+}
+
 cross_examine() {
   local case_name="$1" other="$2"
   shift 2
@@ -685,7 +891,9 @@ capture() {
   set +e
   # Create.c:969 的 ask() 会读 stdin，不给重定向就会把脚本自己的 stdin 吃掉；缺省
   # /dev/null 与上游从 nohup/ssh 拿到 EOF 的情形一致，CAPTURE_STDIN 让单条用例能喂输入。
-  "$BIN" "$@" <"${CAPTURE_STDIN:-/dev/null}" >"$CURRENT_DIR/$case_name.stdout" 2>"$CURRENT_DIR/$case_name.stderr"
+  # CAPTURE_ENV 同理，是给单条用例加环境变量用的（`ext-*-nop` 拿它复刻上游
+  # check_no_platform() 那一支，super-intel-43.c:643）：两侧必须同一个变量名才谈得上对拼。
+  env ${CAPTURE_ENV[@]+"${CAPTURE_ENV[@]}"} "$BIN" "$@" <"${CAPTURE_STDIN:-/dev/null}" >"$CURRENT_DIR/$case_name.stdout" 2>"$CURRENT_DIR/$case_name.stderr"
   local status=$?
   set -e
   printf '%s\n' "$status" >"$CURRENT_DIR/$case_name.exit"
@@ -1153,6 +1361,36 @@ with open(output, 'w', encoding='utf-8') as stream:
     json.dump(rows, stream, ensure_ascii=False, indent=2, sort_keys=True)
     stream.write('\n')
 PY
+}
+
+# SYSFS 族的公共换算：把内核 %pU 形态的 uuid 改成 %08x:%08x:%08x:%08x（每四个字节反一次）。
+# 这是 sysfs.c:1001-1002 那句裸 `memcmp(dev->uuid, rules->uuid, sizeof(int[4]))` 的后果——上游
+# 不走 same_uuid(..., st->ss->swapuuid)，比的是内核那块 int[4] 的小端内存镜像，所以能命中的
+# 拼写永远是“反组”那一种：1.x 上等于 /run/mdadm/map 行，0.90 上等于 --examine 行（g179 两侧实测）。
+revgroups() { # revgroups <md/uuid>
+  local raw=${1//-/} out= g grp
+  for g in 0 1 2 3; do
+    grp=${raw:$((g * 8)):8}
+    out+="${out:+:}${grp:6:2}${grp:4:2}${grp:2:2}${grp:0:2}"
+  done
+  printf '%s' "$out"
+}
+
+# SYSFS 装配一次：写 conf → 固定空壳 → --assemble → 立即与静置两份快照 → 停阵。
+# 族内用例之间只 stop 不 reset_members，超级块要留给下一条用例复用。
+sysfs_asm() { # sysfs_asm <case> <SYSFS 行...>
+  local case_name="$1"
+  shift
+  local conf="$SUITE_TMP/$case_name.conf" line
+  : >"$conf"
+  for line in "$@"; do
+    printf 'SYSFS %s\n' "$line" >>"$conf"
+  done
+  ensure_md_shell "$ARRAY"
+  capture "$case_name" "$ARRAY" --assemble -c "$conf" "$ARRAY" "${loops[@]:0:3}"
+  wait_idle "$ARRAY"
+  snapshot_state "${case_name}-idle" "$ARRAY"
+  stop_if_active "$ARRAY"
 }
 
 # 造一份集群位图现场：一律由上游建阵（两侧起点逐字节相同）、clu_craft 覆写 bms，然后停阵。
@@ -1666,6 +1904,49 @@ run_suite() {
   capture assemble-byteorder-meta-first "$ARRAY" --assemble --metadata=1.2 --update=byteorder --scan
   capture assemble-byteorder-first "$ARRAY" --assemble --update=byteorder --metadata=1.2 --scan
 
+  # ---------- sysfs.c:1041-1101 解析 + 989-1015 消费（唯一可达点 Assemble.c:1212）----------
+  # 消费侧挂在 start_array 里 RUN_ARRAY 成功、reopen_mddev() 之后、“has been started” 之前，
+  # 所以用例形态是“SYSFS 行 + 一次真装配”，看 pr_err 的位置、两份头插的遍历序、属性是否真写进去。
+  # 命中一律用 uuid= 驱动：上游 name= 比的是命令行那串 mddev（Assemble.c:1909 原样下传），而
+  # sysfsline 又要求 name= 必须 /dev/md/ 开头（sysfs.c:1047-1057），harness 全用数字名 `/dev/md124`，
+  # 两者永远比不上——这条限制本身是要留档的上游行为，见 sysfs-name-miss。具名阵列的 name= 命中
+  # 路径（含 pr_err 相对启动提示的次序）由 .state/vm-g179-sysfs.sh 取证，VM 上十个用例全 SAME。
+  local sysfs_uuid sysfs_rev
+  create_array sysfs-base raid5 3 --chunk=64K
+  sysfs_uuid="$(cat "/sys/block/${ARRAY#/dev/}/md/uuid")"
+  sysfs_rev="$(revgroups "$sysfs_uuid")"
+  stop_array sysfs-base-stop
+  # 内核 %pU 原样（正组）匹配不上，反组才匹配：裸 memcmp 的端序方向。
+  sysfs_asm sysfs-uuid-kern "uuid=$sysfs_uuid nosuchattr=7"
+  sysfs_asm sysfs-uuid-rev "uuid=$sysfs_rev nosuchattr=7"
+  # 真写：过得了 sysfs_rules_apply_check（sysfs.c:951-987 realpath 纯字节前缀）就交给
+  # sysfs_set_str 落地，静置快照里 stripe_cache_size 应当被改成 8192。
+  sysfs_asm sysfs-write "uuid=$sysfs_rev stripe_cache_size=8192"
+  # 两条规则 × 行内两个词：规则表与属性表都是头插（sysfs.c:1087-1088/1099-1100），
+  # 所以 pr_err 序是文件倒序 + 词序倒序，即 c、a、b。
+  sysfs_asm sysfs-order "uuid=$sysfs_rev b=2 a=1" "uuid=$sysfs_rev c=3"
+  # 过了 check 但内核拒绝写的属性在 4.3 是静默的：sysfs_set_str 的失败只进 dprintf
+  # （sysfs.c:474-477），而 mdadm.h:1877-1878 在非 DEBUG 编译下把 dprintf 编成空语句；
+  # 4.5 才换成真报错。这一条同时用来确认基线确实是 4.3。
+  sysfs_asm sysfs-ro "uuid=$sysfs_rev array_state=readonly"
+  sysfs_asm sysfs-name-miss "name=/dev/md/parity nosuchattr=7"
+  # 有身份没属性 → 整条规则空转；有属性没身份 → 整行作废（sysfs.c:1093-1098）。
+  sysfs_asm sysfs-identity "uuid=$sysfs_rev"
+  # 解析侧六条告警走的是 conf 读取路径，不需要真阵列；目标给一个不存在的具名阵列，
+  # 告警必须排在任何装配尝试之前（主机与 g179 实测同位置）。
+  local sysfsp_conf="$SUITE_TMP/sysfs-parse.conf"
+  {
+    printf 'SYSFS name=relative x=1\n'
+    printf 'SYSFS name=/dev/md/a name=/dev/md/b x=1\n'
+    printf 'SYSFS uuid=zz x=1\n'
+    printf 'SYSFS name=/dev/md/c noequals x=1\n'
+    printf 'SYSFS name=/dev/md/d empty= x=1\n'
+    printf 'SYSFS uuid=00000000:00000000:00000000:00000000 x=1\n'
+    printf 'SYSFS x=1\n'
+  } >"$sysfsp_conf"
+  capture sysfs-parse-warn "$ARRAY" --assemble -c "$sysfsp_conf" /dev/md/sysfs-nonexistent "${loops[@]:0:3}"
+  reset_members
+
   # ---------- policy.c:463-928 POLICY 行 → --udev-rules ----------
   # 取证脚本 .state/vm-g85.sh 的上游实测：Write_rules() 自己不读配置，能不能出规则
   # 取决于 mdadm.c:1329-1330 那道 --homehost 门；规则序是文件倒序（policyline 头插）、
@@ -1925,21 +2206,31 @@ run_suite() {
   capture_inc inodom-90-domain "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-90mis.conf" "${loops[2]}"
   inodom_teardown
 
-  # 0.90 阵列 + 域匹配（g154 A4）：门全过，最后要 Manage_subdevs 真把盘加进去才有
-  # “added … as spare for md124”。候选 manage 侧的超级块采样 array_base_superblock() 只认
-  # 1.x（Superblock::read），0.90 上拿不到样本 → rv=1 → “failed to add …”（g166 A/B）。
-  # 分叉点在写侧而不在 POLICY 链，所以上面那条已经把域门钉死；这两条留在 known 表里当
-  # PARITY-MANAGE-090 的哨兵，超级块写侧补齐后会自动变绿。
+  # 0.90 阵列 + 域匹配（g154 A4 → g180/g181）：门全过，最后要 Manage_subdevs 真把盘加进去
+  # 才有 “added … as spare for md124”。写侧已按上游落码：样本取自槽位号最小那块 SYNC 盘上
+  # 的超级块（Manage.c:742-766），add_to_super0（super0.c:839-866）只改 disks[number] 五个字
+  # + this_disk + sb_csum，不抬计数也不抬 events，再由 write_init_super0（super0.c:921-949）
+  # 整块 4096 字节回写。域门本身仍由上面那条 inodom-90-domain 逐字钉住。
   inodom_run 0.90
   printf 'DEVICE %s\nDEVICE %s\nDEVICE %s\nPOLICY path=inodom-mem* action=spare domain=A\nPOLICY path=inodom-bare* action=spare domain=A\n' \
     "${loops[0]}" "${loops[1]}" "${loops[2]}" >"$SUITE_TMP/inodom-90.conf"
   capture_inc inodom-90 "$ARRAY" --incremental -vv -c "$SUITE_TMP/inodom-90.conf" "${loops[2]}"
+  wait_idle "$ARRAY"
+  snapshot_state inodom-90-idle "$ARRAY"
+  save_super0 inodom-90 "${loops[@]:0:3}"
   inodom_teardown
 
-  # 同一条链的直给版：upstream 写出一份 this=2/…/spare 的 0.90 超级块（g166 A 的
-  # --examine 与候选读侧逐字一致），候选退 1 且盘上什么都没写。
+  # 同一条链的直给版：--manage --add 走完整写侧。盘表取的是内核收敛后的形状——mdadm 写
+  # 的那份只是中间态（g181 的 O_DIRECT 轮询实测：刚落盘 L3 上仍是样本的 nr_disks=1/
+  # working=1/spare=0，几百毫秒后就被内核 md_update_sb 抬到 nr=3/working=3/spare=2），
+  # 所以比对排在 wait_idle 之后。-idle.state 顺手钉住 sysfs_freeze_array 的收尾
+  # （Manage.c:1718-1720：只有 frozen>0 才写回 idle；外部已经冻住时 sysfs_freeze_array 返 0
+  # → frozen=-1 → 不写，两侧同样残留，由 .state/vm-g181-freeze.sh 取证）。
   inodom_run 0.90
   capture manage-add090 "$ARRAY" --manage "$ARRAY" --add "${loops[2]}"
+  wait_idle "$ARRAY"
+  snapshot_state manage-add090-idle "$ARRAY"
+  save_super0 manage-add090 "${loops[@]:0:3}"
   inodom_teardown
   
   # 备盘规则不写 domain=：path= 规则在场 + 这块盘有 by-path 链接 → policy.c:386-393 的
@@ -2587,6 +2878,71 @@ POLICY type=disk domain=unknown' 1
   save_super grow-shrink-prestop "${loops[@]:0:4}"
   stop_array grow-shrink-stop
   save_super grow-shrink "${loops[@]:0:4}"
+  reset_members
+
+  # 收缩 reshape 的第二批（VM g191/g194 两侧真值，逐字对齐后摘掉 PARITY-GROW-SHRINK）：
+  #   grow-shrink-nobk 不带 --backup-file → Grow.c:3347 的 set_new_data_offset（2478-2691），
+  #     成员 data_offset 被持久抬高、备份文件不落盘（g191 r6-4-53nb）；
+  #   grow-shrink-r5 raid5 5→4 把数据盘从 4 缩到 3 → 命中 Grow.c:3315-3323 的 reduce 门，
+  #     退 1、三行文案、阵列形状不变（g191 r5-5-4）；
+  #   grow-shrink-r0 raid0 4→3 先被 Grow.c:1470-1476 定成 raid4 中间形态，于是 level of …
+  #     changed to raid4 抢在 reduce 三行之前，且阵列确实留在 raid4/5 盘（g194 r0-4-3）。
+  create_array grow-shrink-nobk-base raid6 4
+  reset_backup_link
+  capture grow-shrink-nobk "$ARRAY" --grow "$ARRAY" --level raid5 --raid-devices 3
+  sleep 0.5
+  snapshot_state grow-shrink-nobk "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-shrink-nobk-idle "$ARRAY"
+  save_super grow-shrink-nobk-prestop "${loops[@]:0:4}"
+  stop_array grow-shrink-nobk-stop
+  save_super grow-shrink-nobk "${loops[@]:0:4}"
+  reset_members
+
+  create_array grow-shrink-r5-base raid5 5
+  reset_backup_link
+  capture grow-shrink-r5 "$ARRAY" --grow "$ARRAY" --raid-devices 4 \
+    --backup-file "$SUITE_TMP/grow-shrink-r5.json"
+  sleep 0.5
+  snapshot_state grow-shrink-r5 "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-shrink-r5-idle "$ARRAY"
+  save_super grow-shrink-r5-prestop "${loops[@]:0:5}"
+  stop_array grow-shrink-r5-stop
+  save_super grow-shrink-r5 "${loops[@]:0:5}"
+  reset_members
+
+  create_array grow-shrink-r0-base raid0 4
+  reset_backup_link
+  capture grow-shrink-r0 "$ARRAY" --grow "$ARRAY" --raid-devices 3 \
+    --backup-file "$SUITE_TMP/grow-shrink-r0.json"
+  sleep 0.5
+  snapshot_state grow-shrink-r0 "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-shrink-r0-idle "$ARRAY"
+  save_super grow-shrink-r0-prestop "${loops[@]:0:4}"
+  stop_array grow-shrink-r0-stop
+  save_super grow-shrink-r0 "${loops[@]:0:4}"
+  reset_members
+
+  # set_new_data_offset 的 delta_disks < 0 一支（Grow.c:2566-2571）：raid5 5→4 时
+  # before.data_disks=4 / after=3，新 data_offset = 当前值 + min_offset_change，
+  # 不需要任何 space_before/space_after 判定，也不会写 reshape_direction。VM g194 的
+  # r5-5-4nb 证明“不先截容量”两侧都只会撞上 Grow.c:3315-3323 的 reduce 门，所以这一
+  # 例必须先用 --array-size 196608（= 3 × Used Dev Size）把阵列截到收缩后装得下的
+  # 大小，才轮得到快路。两侧真值已在 parity-v68 取回、v69 全绿收口（`.state/parity-v69.txt:396-400`，
+  # 见 feature-audit §35.9/§35.10：分歧只出在 readdir 序与 map_dev 全名，不是几何）。
+  create_array grow-shrink-nobk-r5-base raid5 5
+  reset_backup_link
+  capture grow-shrink-nobk-r5-trunc "$ARRAY" --grow "$ARRAY" --array-size 196608
+  capture grow-shrink-nobk-r5 "$ARRAY" --grow "$ARRAY" --raid-devices 4
+  sleep 0.5
+  snapshot_state grow-shrink-nobk-r5 "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-shrink-nobk-r5-idle "$ARRAY"
+  save_super grow-shrink-nobk-r5-prestop "${loops[@]:0:5}"
+  stop_array grow-shrink-nobk-r5-stop
+  save_super grow-shrink-nobk-r5 "${loops[@]:0:5}"
   reset_members
 
   create_array grow-size-base raid1 2
@@ -3449,6 +3805,97 @@ POLICY type=disk domain=unknown' 1
   capture prefer-brief "$ARRAY" --detail --brief -v --prefer=disk "$ARRAY"
   stop_array prefer-stop
   reset_members
+
+  # ---------- external metadata（-e imsm/ddf/gpt/mbr）的拒绝面 ----------
+  # 取证：`.state/vm-g190-external.sh` 的 98 条探针，up 侧真值
+  # `.state/g190-fetch/round4/x-up.txt`（md5 8151648dc0f383003941b556a2b71b3b），两侧对拼
+  # 95 IDENTICAL / 3 上游崩溃（见下面那一注）。
+  # create 那一发只在 `Create.c:662-667`（`validate_geometry(…, dev = NULL, …)`）出局：
+  #   imsm → super-intel-43.c:396 的 pr_vrb（autolayout 支在 7779-7788，文案在 7786），门是
+  #     `c->verbose >= 0`（Create.c:666 传的），所以 -q 静默但仍退 1；gpt/mbr → super-gpt.c:207 / super-mbr.c:193 的裸 pr_err。
+  # -e bogus/external 在解析期退 2（mdadm.c:398-404 整张 superlist 落空 → unrecognised
+  # metadata identifier）；`--level=container` 不给 -n 先撞 mdadm.c:1476 的
+  # no raid-devices specified.；--build 的 -e 在 mdadm.c:1185-1192 退 2。
+  # ddf 的 container 形态仍不进用例：上游 `-e ddf --level=container` 真能建容器
+  # （g185 实测 `.state/g185/t2-up.txt:128-130` 的 “container /dev/md127 prepared.”），
+  # 那是功能缺口而不是拒绝文案（见 feature-audit §36.4）；但它的**裸盘与形状**两支都已
+  # 逐字复刻（super-ddf.c:3321-3390 + Create.c:804/897），所以 -e ddf 本身照其余三型钉住。
+  # 上游自己在这族里有三处崩溃，也不拿它当基线：--examine-badblocks -e imsm 与
+  # --incremental -e imsm 是 SIGSEGV（rc=139），IMSM_NO_PLATFORM=1 --create -e imsm 不给
+  # --level 是 SIGABRT（rc=134，“failed to retrieve scsi serial, aborting”）。
+  capture ext-create-imsm "" --create "$ARRAY2" --metadata=imsm --run --force --level=0 \
+    --raid-devices=2 --size=16M "${loops[6]}" "${loops[7]}"
+  capture ext-create-imsm-quiet "" --create "$ARRAY2" --metadata=imsm --run --force --quiet \
+    --level=1 --raid-devices=2 --size=16M "${loops[6]}" "${loops[7]}"
+  capture ext-create-gpt "" --create "$ARRAY2" --metadata=gpt --run --force --level=0 \
+    --raid-devices=2 --size=16M "${loops[6]}" "${loops[7]}"
+  capture ext-create-mbr "" --create "$ARRAY2" --metadata=mbr --run --force --level=0 \
+    --raid-devices=2 --size=16M "${loops[6]}" "${loops[7]}"
+  capture ext-create-bogus "" --create "$ARRAY2" --metadata=bogus --run --force --level=0 \
+    --raid-devices=2 --size=16M "${loops[6]}" "${loops[7]}"
+  capture ext-create-external "" --create "$ARRAY2" --metadata=external --run --force --level=0 \
+    --raid-devices=2 --size=16M "${loops[6]}" "${loops[7]}"
+  capture ext-create-container "" --create "$ARRAY2" --metadata=imsm --run --force \
+    --level=container --size=16M "${loops[6]}" "${loops[7]}"
+  capture ext-build-imsm "" --build "$ARRAY2" --metadata=imsm --level=0 --raid-devices=2 \
+    "${loops[6]}" "${loops[7]}"
+  # ddf 的 create 链与 imsm/gpt/mbr 不同：它不在 `Create.c:662` 那一发出局，而是真走到
+  # 逐盘循环。两道门都在 autolayout 里：形状门 `super-ddf.c:583` 的 err_bad_md_layout 是无
+  # 条件 pr_err（%x 打 layout）+ `:3329` 那句受 verbose 管，命中后 `Create.c:662` 直接
+  # return 1，只有两行；形状过了才轮到逐盘 `:3367-3375` 的 O_EXCL——裸盘开得上就是
+  # “a container is required.”，每盘两句（:3371 + Create.c:804），末尾 Create.c:897 的
+  # “create aborted” 无句点。全 missing 则两句都不打，只剩 Create.c:885-887 那一句。
+  capture ext-create-ddf "" --create "$ARRAY2" --metadata=ddf --run --force --level=0 \
+    --raid-devices=2 --size=16M "${loops[6]}" "${loops[7]}"
+  capture ext-create-ddf-quiet "" --create "$ARRAY2" --metadata=ddf --run --force --quiet \
+    --level=0 --raid-devices=2 --size=16M "${loops[6]}" "${loops[7]}"
+  capture ext-create-ddf-shape "" --create "$ARRAY2" --metadata=ddf --run --force --level=1 \
+    --raid-devices=4 --size=16M "${loops[@]:4:4}"
+  capture ext-create-ddf-missing "" --create "$ARRAY2" --metadata=ddf --run --force --level=0 \
+    --raid-devices=2 --size=16M missing missing
+  # Create.c:592-595 排在 662 之前，只看 superswitch 的 `.external`（super-intel-43.c:13022、
+  # super-ddf.c:5164）：imsm/ddf 带备盘报这一句，gpt/mbr 那张表（super-mbr.c:197、
+  # super-gpt.c:211）没这一项，照旧走 “… cannot be used this way”。--level 必须是允许
+  # 备盘的级别，raid0/linear 早在 mdadm.c:635-639 就被拦（见 cli-compat 那一族）。
+  capture ext-create-imsm-spare "" --create "$ARRAY2" --metadata=imsm --run --force --level=1 \
+    --raid-devices=2 --spare-devices=1 --size=16M "${loops[@]:4:3}"
+  capture ext-create-ddf-spare "" --create "$ARRAY2" --metadata=ddf --run --force --level=1 \
+    --raid-devices=2 --spare-devices=1 --size=16M "${loops[@]:4:3}"
+  capture ext-create-gpt-spare "" --create "$ARRAY2" --metadata=gpt --run --force --level=1 \
+    --raid-devices=2 --spare-devices=1 --size=16M "${loops[@]:4:3}"
+  # 空盘上的三份 load_super 退化链（super-intel-43.c:5389 / super-gpt.c:69 / super-mbr.c:71）：
+  # examine 三支都退 0（Examine.c:113-117 只 continue，不动 rv）；--brief 时 Examine.c:93-95
+  # 把 devname 换成 NULL，连那几行都没有。assemble 退 1 并补 “has no superblock - assembly
+  # aborted”（Assemble.c:338）；zero 按 Kill.c 分叉：gpt/mbr 的 superswitch 没有
+  # init_super，在 Kill.c:60-65 就退 4（mdadm.c:1886-1887 的 `if (ss)` 不抹 4 位）；
+  # imsm 的 load_super 返 2，走到 Kill.c:66-82 只有 --force 才抹并补 “superblock zeroed
+  # anyway”（g190 zero-force：三行 + 这一句 + rc=0），否则原样退 2。静默那道门
+  # （super-intel-43.c:5395/5405）返 1，不满足 `force && rv >= 2`，--force 也仍旧退 1。
+  capture ext-examine-imsm "" --examine "${loops[7]}" --metadata=imsm
+  capture ext-examine-gpt "" --examine "${loops[7]}" --metadata=gpt
+  capture ext-examine-mbr "" --examine "${loops[7]}" --metadata=mbr
+  # ddf 的 load_super（super-ddf.c:3321 之前那一段 anchor 读）在空盘上只打一句
+  # “no DDF anchor found on %s”；它同样有 init_super，所以 zero 退 2、--force 退 0 并补
+  # “superblock zeroed anyway”（Kill.c:60-65/66-82）；assemble 退 1 补两句（Assemble.c:303-305/338）。
+  capture ext-examine-ddf "" --examine "${loops[7]}" --metadata=ddf
+  capture ext-brief-ddf "" --examine --brief "${loops[7]}" --metadata=ddf
+  capture ext-assemble-ddf "$ARRAY" --assemble "$ARRAY" --metadata=ddf "${loops[7]}"
+  capture ext-zero-ddf "" --zero-superblock "${loops[7]}" --metadata=ddf
+  capture ext-zero-ddf-force "" --zero-superblock --force "${loops[7]}" --metadata=ddf
+  capture ext-brief-imsm "" --examine --brief "${loops[7]}" --metadata=imsm
+  capture ext-assemble-imsm "$ARRAY" --assemble "$ARRAY" --metadata=imsm "${loops[7]}"
+  capture ext-zero-imsm "" --zero-superblock "${loops[7]}" --metadata=imsm
+  capture ext-zero-imsm-force "" --zero-superblock --force "${loops[7]}" --metadata=imsm
+  capture ext-zero-gpt "" --zero-superblock "${loops[7]}" --metadata=gpt
+  # IMSM_NO_PLATFORM=1 那一支（g190 的 nop-* 组）：check_no_platform()（super-intel-43.c:643）
+  # 在 find_intel_hba_capability() 的 :4770-4774 短路返回 0，“is not attached”与
+  # “No OROM/EFI properties”两句都不打，接着读到 load_and_parse_mpb() 的 :4536 与
+  # load_super_imsm 的 :5445，assemble 的尾部两句不变（Assemble.c:303-305/:338）。
+  CAPTURE_ENV=(IMSM_NO_PLATFORM=1)
+  capture ext-assemble-imsm-nop "$ARRAY" --assemble "$ARRAY" --metadata=imsm "${loops[7]}"
+  capture ext-examine-imsm-nop "" --examine "${loops[7]}" --metadata=imsm
+  unset CAPTURE_ENV
+  reset_members
 }
 
 reset_partition_members() {
@@ -3525,13 +3972,14 @@ known = {
     # mdadm.c:417-420 只清成员的 writemostly 不碰阵列，两处都已按上游落码，
     # 真值由 VM g69 逐条钉住，不再列入已知边界。
     'query-inactive': 'PARITY-UPSTREAM-BUG',
-    'grow-shrink': 'PARITY-GROW-SHRINK',
+    # 减少 raid-devices 的收缩 reshape 已按 Grow.c:3315-3323 的 reduce 门、2478-2691 的
+    # set_new_data_offset 与 raid0 takeover 形状落码，grow-shrink 四支在 VM g191/g194
+    # 两侧逐字全等（见 feature-audit §35），旧 PARITY-GROW-SHRINK 不再列入已知边界。
     # 上游 mdadm 4.3 --incremental --run --scan 在 Incremental.c 的 rebuild-assume-clean
     # 分支上因 NULL 解引用 SIGSEGV（rc=139），候选保持 rc=0 静默不跟随崩溃。
     'inc-run-scan-known': 'PARITY-UPSTREAM-CRASH',
-    # 0.90 阵列的加盘：manage 侧的超级块采样只认 1.x，见 README 的 PARITY-MANAGE-090。
-    'inodom-90': 'PARITY-MANAGE-090',
-    'manage-add090': 'PARITY-MANAGE-090',
+    # 0.90 阵列的加盘（inodom-90 / manage-add090）已按 add_to_super0/write_init_super0 落码，
+    # 盘表形状由 save_super0 逐字段比对，不再列入已知边界（旧 PARITY-MANAGE-090）。
     # --assemble --scan / --incremental 的设备名与 chosen 已按 create_mddev 对齐
     # （mdopen.c:188-381），外部位图文件（CreateBitmap + SET_BITMAP_FILE）已在
     # create/build/grow/assemble 四个入口实现，不再列入已知边界。
@@ -3597,6 +4045,13 @@ def normalize_super(text):
         # 第 14 节 “不能拿 Events 绝对值当断言” 与此同源，Events 的读侧回归由 --detail/--examine
         # 的输出文本用例守住，这里与 bitmap 的 events 一样按 volatile 归一。
         row['events'] = '<VOLATILE>'
+        # save_super0 的 ctime/utime 与 Update Time 同性质：两侧各自建阵，这两个字段就是
+        # “跑到那一例时的挂钟时刻”，不是语义差异（parity-v65 的 inodom-90 / manage-add090 首轮就是
+        # 差在这里，盘表、计数、this_disk、校验和复核全部逐字相同）。只对带这两个字的行生效，
+        # 1.x 的行不受影响。
+        for volatile in ('ctime', 'utime'):
+            if volatile in row:
+                row[volatile] = '<VOLATILE>'
         bitmap = row.get('bitmap')
         if isinstance(bitmap, dict):
             # 位图超级块的 UUID 就是阵列 UUID；events / events_cleared 由内核在
@@ -3655,6 +4110,15 @@ for exit_path in sorted(ref_dir.glob('*.exit')):
             if left != right:
                 issues.append('asynchronous recovery start; idle state used')
             continue
+        if suffix == 'state' and case in {'stopbusy-stop', 'stopbusy-stop-quiet', 'stopbusy-manage'}:
+            # 挂载中的 raid1 在 array_state 上只有两种合法取值：还有 in-flight 写时是 active，
+            # 写回落下去之后是 clean。两侧各跑一遍 mkfs.ext4 + mount，快照拍到哪一档取决于那一轮
+            # 的写回有没有结束（parity-v65：ref 三张都是 active，candidate 到第三张已转 clean，
+            # 而两侧的 rc 与文案逐字全等）。这一族要钉的是“停不下来”（rc=1 + 节点仍在 + 成员仍
+            # in_sync + map 行保留），不是写回时刻，所以只把 active/clean 折成一个 <running>，
+            # 其余字段照旧参与比对（真被停掉了会落到 clear/inactive，仍然报分差）。
+            left = re.sub(r'^array_state=(?:active|clean)$', 'array_state=<running>', left, flags=re.M)
+            right = re.sub(r'^array_state=(?:active|clean)$', 'array_state=<running>', right, flags=re.M)
         if suffix == 'super':
             left = normalize_super(left)
             right = normalize_super(right)

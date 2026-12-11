@@ -76,6 +76,23 @@ Chinese-only; the screenshots below were taken against the `simulation` backend,
   `map_act() >= act_spare_same_slot` gate (unknown actions return `act_err` and pass), per-`path`
   de-duplication, forced `ENV{DEVTYPE}=="part"` for `PART-POLICY`, the 1022-byte `snprintf` truncation
   that also eats the newline, and the `.temp` + `creat(0644)` + `fsync` + `rename` write.
+- `SYSFS` lines of `mdadm.conf` are parsed like `sysfs.c:1041-1101` (all six `sysfsline()` warnings
+  verbatim, head-inserted rule and attribute lists) and consumed like `sysfs.c:989-1015` at the one
+  reachable call site, `Assemble.c:1212` — after `RUN_ARRAY` and `reopen_mddev()`, before the
+  "has been started" line. Upstream matches a rule `uuid=` with a bare `memcmp(int[4])` instead of
+  `same_uuid(..., st->ss->swapuuid)`, so on little-endian the spelling that matches is the
+  `/run/mdadm/map` `%08x` form for 1.x and the `--examine` form for 0.90; RAIDman reproduces that
+  quirk rather than "fixing" it (see `docs/feature-audit.md` §32).
+- Adding a disk to a **0.90** array (`--manage --add/--add-spare/--re-add`, `--incremental`) writes the
+  member superblock through the same path as upstream: the template is re-read from the in-sync member
+  with the lowest slot number (`Manage.c:742-766`, including its 60 KiB bitmap area, which
+  `write_bitmap0(NoUpdate)` copies verbatim), `add_to_super0()` (`super0.c:839-866`) then rewrites only
+  `disks[number]`, `this_disk` and `sb_csum` — disk counters and the event count are deliberately left
+  alone for the kernel to raise — and `store_super0()` writes the whole 4096-byte block back as read, so
+  the words RAIDman does not model (`gvalid_words`, `cp_events`, `recovery_cp`, the second half of each
+  disk entry) survive the rewrite. Every management operation also freezes the array first like
+  `Manage.c:1623-1628`/`1691-1695` and returns `sync_action` to `idle` on the way out only when it was
+  the one that froze it (`sysfs.c:896-917`; see `docs/feature-audit.md` §33).
 - mdadm-style exit codes: `2` for argument errors, `1` for runtime errors, `0–4` for `--detail --test` health.
 - `--test` dry-run on create/build/assemble/manage/grow, matching upstream exit codes and output byte for
   byte (the first four exit `2`; `--manage --test` follows `Manage.c:1721-1729` and is not a dry run).
@@ -382,7 +399,7 @@ compatibility tests deliberately set them to invalid paths to prove the point.
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --all-targets      # 312 unit tests (306 core + 6 server)
+cargo test --workspace --all-targets      # 321 unit tests (315 core + 6 server)
 cargo build --workspace --release
 
 npm --prefix web ci
@@ -414,13 +431,25 @@ The reference baseline is upstream `mdadm - v4.3` (Ubuntu `4.3-1ubuntu2.1`). `sc
 both implementations against the same loop devices and compares exit codes, stdout/stderr, sysfs state,
 settled superblock fields (0.90 and 1.x) and cross-implementation `--examine` results.
 
-Latest recorded full run (parity-v62, binary md5 `4d7e980c…`): **691 cases, 0 failures, 0 unclassified
-format diffs** — 688 byte-for-byte / semantically identical, 3 hitting documented known-boundary markers. The suite grew
+Latest recorded full run (parity-v69, 752 cases): **752 byte-for-byte / semantically identical, 0
+failures, 0 unclassified format diffs, 0 known-boundary hits** — all 752 cases green for the first time.
+parity-v68 (752 cases) had exactly 1 FAIL (`grow-shrink-nobk-r5`, differing only in the device name inside
+`Cannot set new_offset for …`); that difference was traced on VM evidence g195/g196 (§35.10) to the
+`sra->devs` readdir order (`sysfs.c:284-350`) and `map_dev(major,minor,0)` full name (`mdadm.h:867-870`)
+— both candidate-invented details — and fixed in the binary used for v69. parity-v67 (747 cases, +42) had already retired the last live marker: the
+no-backup shrink family (`grow-shrink-nobk*`, §35) and the external-metadata rejection family (`ext-*`, 30
+— §36) entered there and `PARITY-GROW-SHRINK` was deleted with it; v68 (+5, the `grow-shrink-nobk-r5`
+family) is the run where `grow-shrink-nobk` went FAIL → PASS once the `set_new_data_offset()` fast path
+landed (§35.9). Earlier, parity-v63 → v64 added the `mdadm.conf` `SYSFS` family (`sysfs-*`, 11 — §32) and parity-v66
+turned the two 0.90 add-disk cases (`inodom-90`, `manage-add090`) from `PARITY-MANAGE-090` into ordinary
+assertions: both now also compare the on-disk 0.90 superblock field by field through a new `save_super0()`
+helper that reads the tail reservation with `O_DIRECT` (§33). The suite grew
 from 151 cases at parity-v14 by adding the bitmap chain (internal and file-based), `0.90`/`1.0`/`1.1`
 metadata, named arrays (`/dev/md/<name>` + `/run/mdadm/map`), `--dump`/`--restore`, the config-file warning
 family, the parse-time syntax gates, the create-time filesystem/partition-table checks, the whole
 `--incremental` chain (`Incremental.c:49-644`, 25+ cases) and the POLICY-line → `--udev-rules` generator
-(`policy.c:479-928`). Since then (parity-v46 → v51 → v56 → v59 → v60 → v61 → v62, 414 → 551 → 575 → 623 → 671 → 673 → 691 cases without dropping one) the
+(`policy.c:479-928`). Since then (parity-v46 → v51 → v56 → v59 → v60 → v61 → v62 → v64 → v67 → v68 → v69, 414 → 551 → 575 → 623 → 671 → 673 →
+691 → 705 → 747 → 752 cases without dropping one) the
 suite picked up the POLICY `auto=` consumer gate (`incpol-*`/`scanpol-*`, 24), the checksum-agnostic
 superblock read side (`csum*`, 33), the `--force` assembly semantics (`force-*`, 30), the `--grow` gate order
 with the RAID1 shortcut and linear `--add` (`grow*`, 61 — family sizes here count the `.state`/`.super`
@@ -445,7 +474,10 @@ p/m/d/i only keeps the first value and pr_err’s `only specify … <new> ignore
 `--build --verbose` size-line suppression (`build-verbose`, 1 — `Build.c` does not reuse Create.c:912
 `pr_err`), and a KNOWN boundary that deliberately does not replicate the upstream segfault on
 `--incremental --run --scan` (`inc-run-scan-known`, 1 — upstream v4.3 SIGSEGVs at rc 139 on this path,
-candidate keeps rc 0 and stays silent, see §5 `PARITY-UPSTREAM-CRASH`). Since parity-v40 the comparator no
+candidate keeps rc 0 and stays silent, see §5 `PARITY-UPSTREAM-CRASH`). parity-v64 added the
+`mdadm.conf` `SYSFS`-line family (`sysfs-*`, 11 — `sysfs.c:1041-1101` parsing plus the single reachable
+consumer at `Assemble.c:1212`, §32), and parity-v66 gave the two 0.90 add-disk cases a `wait_idle` +
+`-idle` sysfs snapshot on top of the `save_super0()` dump (§33). Since parity-v40 the comparator no
 longer folds the bare program name at the start of a line, so the compile-time `Name[] = "mdadm"` prefix
 (`mdadm.c:41`) is compared literally; the `PARITY-FORMAT` bucket also stopped passing unregistered cases.
 Cases whose immediate sysfs member snapshot can catch the kernel's asynchronous `blocked` window
@@ -459,23 +491,26 @@ Known boundary markers accepted by the parity script:
 
 | Marker | Meaning |
 |---|---|
-| `PARITY-GROW-SHRINK` | shrinking `raid-devices` (RAID6→RAID5) is out of scope — hit by the `grow-shrink` case |
 | `PARITY-KERNEL-RESHAPE-LEAK` | name used in the stress/perf records for a kernel md/raid5 reshape deadlock that upstream mdadm reproduces identically; not an implementation difference and not scored per case |
-| `PARITY-UPSTREAM-BUG` | registered for `query-inactive`, but no parity-v62 case hits it: with the current harness reset the node is gone after `--stop`, so both sides print `cannot open /dev/md124: No such file or directory` and the case is byte-identical. The upstream crash it documents is real and still not replicated — on a node that exists while the array has no level, upstream `--query` reaches `map_num_s()` with `UnSet` and dies on `assert(ret)` at `maps.c:213` (exit 134, seen in parity-v41), whereas the candidate prints `does not appear to be active.` and exits 1 |
+| `PARITY-UPSTREAM-BUG` | registered for `query-inactive`, but no parity-v66 case hits it: with the current harness reset the node is gone after `--stop`, so both sides print `cannot open /dev/md124: No such file or directory` and the case is byte-identical. The upstream crash it documents is real and still not replicated — on a node that exists while the array has no level, upstream `--query` reaches `map_num_s()` with `UnSet` and dies on `assert(ret)` at `maps.c:213` (exit 134, seen in parity-v41), whereas the candidate prints `does not appear to be active.` and exits 1 |
 | `PARITY-UPSTREAM-CRASH` | registered for `inc-run-scan-known`: upstream mdadm 4.3 segfaults on `--incremental --run --scan` (exit 139, seen at `Incremental-Asssemble.c` rebuild-assume-clean path where `mdstat` is dereferenced uninitialised, VM g178 evidence in `.state/g178-verify-1.txt`). The candidate prints nothing and exits 0, deliberately not replicating the crash; parity asserts the divergence stays a KNOWN boundary rather than chasing it |
-| `PARITY-FORMAT`, `PARITY-MISC`, `PARITY-TEST-EXTENSION` | still classified by the script, but no parity-v62 case hits them: help and prompt text is transcribed verbatim (`crates/core/src/help.rs`), the `--misc` family and the `--test` exit codes match upstream. Unregistered format diffs now fail the run instead of being silently accepted |
-| `PARITY-MANAGE-090` | adding a disk to a **0.90** array is not implemented on the candidate side: `array_base_superblock()` only samples 1.x superblocks (`Superblock::read`), so `Manage_subdevs()` fails before writing anything. Upstream `add_to_super0()`+`write_init_super0()` succeeds — `--incremental` prints `added /dev/loopN as spare for mdX` and `--manage --add` prints `added /dev/loopN`, both exit 0, while the candidate prints `failed to add …`/`raidman-mdadm: 参数错误: 阵列没有可用的 1.2 持久超级块` and exits 1 (g166 evidence in `.state/g166-both.txt`). The candidate reads 0.90 arrays fine — its `--examine` on a disk written by upstream is byte-identical — and the domain gate on the same path is locked verbatim by the `inodom-90-domain` case, so only the write side is open. Registered for `inodom-90` and `manage-add090`, which turn green on their own once `super0` writing lands |
+| `PARITY-FORMAT`, `PARITY-MISC`, `PARITY-TEST-EXTENSION` | still classified by the script, but no parity-v66 case hits them: help and prompt text is transcribed verbatim (`crates/core/src/help.rs`), the `--misc` family and the `--test` exit codes match upstream. Unregistered format diffs now fail the run instead of being silently accepted |
 
 ### End-to-end performance against upstream
 
 Same VM, same loop devices, warm cache, alternating A/B, **15 rounds** per scenario, median of wall clock.
-The delivery binaries (`raidman-mdadm` md5 `4d7e980c…`) back the full parity run (parity-v62 = 691
-cases / 688 byte-identical / 3 known boundary / **0 fail**) and `scripts/test-all.sh`; the bench-v23
+The delivery binaries (latest: `raidman-mdadm` md5 `7b5ca17d…`, with the §35.10 readdir-order and
+`map_dev()` fixes; g196 verified, parity-v69 = **752 cases / 752 byte-identical / 0 known boundary /
+0 fail**; prior parity-v67 baseline `e9648e9f…`) back
+the full parity run and `scripts/test-all.sh`; the bench-v23
 medians below were sampled on the earlier baseline binary `04ebdad3…` (parity-v59) and carry over, since
 v60 only adds `--prefer` (default-off) plus the re-add paths, v61 only tweaks two parse-time gates
-(`case 'U'` metadata-argv ordering and the `--assemble --scan` super-user/scan gate order), and v62
+(`case 'U'` metadata-argv ordering and the `--assemble --scan` super-user/scan gate order), v62
 only touches the examine-brief open-error branch, the monitor range gate / banner / duplicate-option
-warnings, and the `--build --verbose` size-line suppression — none of which sit on these 10 hot
+warnings, and the `--build --verbose` size-line suppression, and v63–v68 only reach `SYSFS` config
+handling, the **0.90** branch of the manage write side, and the `--grow` reshape shrink fast path
+(`set_new_data_offset()`, `Grow.c:2478-2694`) plus two readdir-order/map_dev display-name fixes — none
+of which sit on these 10 hot
 scenarios; all 300 samples (10 scenarios × 15 rounds × 2 sides) are in `.state/bench-v23.csv` with
 nothing dropped (`rc != 0`: 0 samples):
 
@@ -524,17 +559,57 @@ report, error hints, sync-speed trend) is in [docs/feature-audit.md](docs/featur
 
 - **Metadata**: `0.90`, `1.0`, `1.1` and `1.2` are serialised and parsed natively (default `1.2`, the
   `1.20`/`0.9` spellings accepted), including super0 geometry, the three 1.x placements, checksums and the
-  `--update=metadata` 0.90→1.0 conversion. External layouts (`imsm`, `ddf`, `gpt`, `mbr`) are rejected rather
-  than guessed — those paths need container and platform-firmware interfaces.
+  `--update=metadata` 0.90→1.0 conversion. External layouts (`imsm`, `ddf`, `gpt`, `mbr`) are still not
+  containers, but their **rejection is transcribed verbatim** from upstream: the create autolayout gate
+  (`Create.c:662-667`) with the spare-disk gate in front of it (`Create.c:592-595`, which only fires for
+  the two `superswitch` tables that set `.external`), DDF's shape table and per-disk branches
+  (`super-ddf.c:3321-3333`/`3367-3375`/`3383-3387`, including their `if (verbose)` wrappers), the three
+  `-x`/`--spare-devices` parse gates (`mdadm.c:630-634`/`635-639`/`640-644`, plus the reverse gate at
+  `506-510`), examine's exit-0 degradation (`Examine.c:113-117`), assemble's
+  `no RAID superblock` + `assembly aborted` (`Assemble.c:300-305`/`338`) and zero-superblock's four
+  `Kill.c:47-82` branches (§36: 98 VM g190 probes over four rounds, final round 95 identical / 3
+  upstream-crash paths, §36.7). What remains a functional gap is the container itself — upstream
+  `-e ddf --level=container` really builds one, and the candidate reports its own gap there rather than
+  dressing an unproven path up as verbatim text.
 - **Bitmaps**: internal (`--bitmap=internal`) and file-based (`--bitmap=<path>`, upstream `CreateBitmap` +
   `SET_BITMAP_FILE`) write-intent bitmaps are implemented for create/build/grow/assemble together with
-  `--bitmap-chunk`, `--delay` and `--write-behind`; cluster-md (`--bitmap=clustered`, `--nodes`) is refused.
+  `--bitmap-chunk`, `--delay` and `--write-behind`. The cluster-md side that lives on disk is reproduced as
+  well — `write_bitmap1()`/`write_bitmap0()` per-node slots, `is_bitmap_dirty()`, the `nodes>254` and
+  `cluster md only works with superblock 1.2` gates, `--assemble --nodes=N --home-cluster=X` and the
+  `--update=nodes`/`home-cluster`/`no-bitmap` branches (§28) — while `--create --bitmap=clustered` still
+  exits 1 with `Something wrong with dlm library`, which is upstream's own answer in a build without
+  libdlm.
   Upstream auto-enables an internal write-intent bitmap above 100 GiB for RAID1/4/5/6/10, so `--examine`
   "Unused Space / Bad Block Log" lines at that size tier follow whichever bitmap mode you choose; pass
   `--bitmap=none` (upstream `--bitmap=no`) to keep the bitmap out of the superblock.
-- **Online reshape**: RAID4/5/6 shape changes and RAID4↔RAID5, RAID5→RAID6 only. Reducing `raid-devices`
-  (RAID6→RAID5) is refused — it is the one remaining parity boundary marker. Same-level online growth of
-  RAID0, RAID1 and RAID10 is refused; RAID0/linear `--size` changes and RAID0 `--size=max` are refused.
+- **Online reshape**: RAID4/5/6 shape changes and RAID4↔RAID5, RAID5→RAID6, plus the RAID1 same-level
+  `raid-devices` raise, which follows `Grow.c:3229-3268` and writes `raid_disks` with no backup and no
+  restripe (parity `growr1-*`); cutting a RAID1 back down fails on both sides with
+  `mdadm: failed to set raid disks`, which is why it is not counted as supported.
+  **Reducing `raid-devices` is supported on 1.x metadata** (§35): upstream has no "shrinking is not
+  supported" gate at all, so the candidate transcribes the branches it really has — the intermediate
+  shape computed by `analyse_change()` (`Grow.c:1470-1476` turns a RAID0 cut into RAID4 first, which is
+  why the array is left *at* raid4 with `raid_disks` +1 once the reduce gate `Grow.c:3315-3323` refuses
+  the change), the two spare gates (`Grow.c:3138-3161`) and the monitor-side `impose_level()`
+  (`Grow.c:3640`). The parity `grow-shrink`, `grow-shrink-r5` and `grow-shrink-r0` cases are ordinary
+  assertions now and the `PARITY-GROW-SHRINK` marker is gone. The no-backup fast path
+  `set_new_data_offset()` (`Grow.c:2478-2694`, entered from `Grow.c:3346`) is transcribed as well: when
+  `--backup-file` is absent the candidate raises every member's `data_offset` through the sysfs
+  `new_offset` attribute and lets the kernel move the data, so no key-region backup is written at all.
+  parity-v68 confirms both sides then leave the same geometry on disk — `data_offset=198656`,
+  `data_size=325632`, `new_offset=194560`, `reshape_position=262144` (§35.8 derives them from
+  `super1.c:1019-1081` plus `Grow.c:2437-2476`, §35.9 lists the sites) — which is what turned
+  `grow-shrink-nobk` from the only FAIL of parity-v67 into a PASS. The one FAIL parity-v68 kept,
+  `grow-shrink-nobk-r5` (the `delta_disks < 0` branch), was only a different device name inside
+  `Cannot set new_offset for …`: VM g195 traced it with `strace` to two candidate-invented details — the
+  member walk order, which upstream takes from the `readdir()` order of `/sys/block/md*/md` as built by
+  `sysfs.c:284-350` rather than from slot order, and the name itself, `map_dev(major, minor, 0)`
+  (`Grow.c:2503`/`2560`, i.e. `/dev/loop22`, not a bare `loop19`) — both fixed and re-verified byte-identical
+  by g196 (§35.10), confirmed by parity-v69 (752 cases, all green). What is still refused is the
+  reshape family on **0.90** metadata (`--size`/`--raid-devices`/`--layout`/`--chunk`/`--level`, §35.7):
+  super0 needs the tail-of-disk key-region backup plus power-cut cases before it can be claimed.
+  Same-level online growth of RAID0 and RAID10 is refused; RAID0/linear `--size` changes and RAID0
+  `--size=max` are refused.
   Whether a takeover actually works depends on your kernel; unverified combinations must not be tried on production data.
   The *decision chain* of an in-flight reshape is reproduced command for command: the `Grow_restart()`
   tail-of-disk backup scan (`Grow.c:4683-4825`), the `Need a backup file to complete reshape of this array.`
@@ -556,18 +631,21 @@ report, error hints, sync-speed trend) is in [docs/feature-audit.md](docs/featur
   `move_spare()`): a degraded array with no spare of its own pulls the first spare out of a same-group array
   and reports `MoveSpare`. `--oneshot`/`--no-sharing` switch sharing off exactly as upstream does
   (`mdadm.c:869-882`), and an `ARRAY` line still needs an identity keyword to be kept at all
-  (`config.c:634-638`). What is missing is the *domain* half of `devid_policy()`: `POLICY` domains
-  (`pol_domain` → `domain_test()` at `Monitor.c:1089-1094`) are not consulted, so a host that relies on
-  udev/POLICY domains can see upstream refuse a migration that RAIDman performs.
-- **Not implemented**: external metadata containers (IMSM/DDF) and `--detail-platform`, the `domain=` and
-  `action=` keys of `POLICY` lines (`domain_test()`/`policy_action_allows()`, `policy.c:192-441` — the rules
-  are parsed, emitted by `--udev-rules` and their `auto=` value *is* consulted by
-  create/assemble/incremental, but domains and action thresholds still gate nothing), upstream's
-  fd-inherited `Grow_continue()` resume (`--grow --continue` works from RAIDman's own checkpoint),
-  `--update=nodes`/`--home-cluster`, udev event integration (`Monitor.c:364`
+  (`config.c:634-638`). The `POLICY` domain half is consulted too: `domain_from_array()` calls
+  `devid_policy()` per member and `domain_test()` gates the migration on `Monitor.c:1089-1094`, and the
+  same gate decides whether a floating spare is adopted in `Assemble.c:581-603` (§25, parity `flo-*`).
+- **Not implemented**: external metadata containers (IMSM/DDF — only their rejection text is verbatim,
+  §36), the IMSM capability dump behind `--detail-platform` (the no-firmware degradation itself is
+  reproduced verbatim, §34), upstream's
+  fd-inherited `Grow_continue()` resume (`--grow --continue` works from RAIDman's own checkpoint), the
+  cross-node DLM/CSM locking behind cluster-md — only its on-disk format and user-space logic are
+  reproduced (§28) —, udev event integration (`Monitor.c:364`
   `udev_wait_for_events()`), `--write-journal`/`--add-journal`,
-  `--consistency-policy` on create, `--write-zeroes`, `--sparc2.2`, and the auxiliary programs (`raid6check`,
-  `test_restripe`, `swap_super`, `probe_roms`). `--slot` and `--member` are **not mdadm 4.3 options** — upstream
+  `--consistency-policy` on create, `--write-zeroes`, `--sparc2.2`, and the auxiliary programs that upstream
+  builds only for `make everything`/`make test` (`raid6check`, `test_stripe` — not `test_restripe` — and
+  `swap_super`; `probe_roms` is not a program in 4.3 at all, it is the `/dev/mem` option-ROM scanner linked
+  into `mdadm` for `--detail-platform`). None of them parse `mdadm` argv and `make install` does not ship
+  them, so they are out of the compatibility target (§7.3). `--slot` and `--member` are **not mdadm 4.3 options** — upstream
   also answers `unrecognized option`, and RAIDman rejects them the same way. `--misc`, `--auto-detect`,
   `--update` (assemble-time superblock fixes) and `--homecluster` are implemented on upstream's own success and
   error paths, not refused.

@@ -65,7 +65,7 @@ pub enum Mode {
     Incremental,
     /// 上游 `--auto-detect` 是 maps.c:120 里的第九个模式（mdadm.c:225-226 无条件把
     /// newmode 设成 AUTODETECT），主 switch 里没有任何 `O(AUTODETECT, …)` 分支，所以
-    /// 除模式无关选项外一律落进 mdadm.c:1183-1192 的 “not valid in auto-detect mode”。
+    /// 除模式无关选项外一律落进 mdadm.c:1185-1192 的 “not valid in auto-detect mode”。
     AutoDetect,
     Misc,
     ZeroSuperblock,
@@ -1220,7 +1220,7 @@ impl MdCommand {
         // exit(1)，比 1366 的门更早（VM g67 普通用户轮实测：`--grow /dev/md4
         // --bitmap=internal` 上游给 “error opening /dev/md4: No such file or directory”）。
         // 放在只有非 root 才会走到的分支里，root 下仍然由 native 的同名检查报同一句：
-        // 上游的 :option --update not valid in grow mode（mdadm.c:1182）在 getopt 循环
+        // 上游的 :option --update not valid in grow mode（mdadm.c:1185-1192）在 getopt 循环
         // 里，比 1293 更早，所以这道 open 不能下移到 validate() 的更前面。
         if matches!(self.mode, Some(Mode::Manage | Mode::Grow)) {
             if let Some(devname) = self.devices.first() {
@@ -1388,6 +1388,34 @@ impl MdCommand {
             return Err(RaidError::Command {
                 code: 2,
                 stderr: format!("mdadm: Raid level {level} not permitted with --build.\n"),
+            });
+        }
+        // mdadm.c:506-510：反过来的次序（-x 在前、--level 在后）一进门就被挡，文案带的是
+        // 原始 optarg（不是数字），与“-x 在后”那一句（mdadm.c:636，带数字）不同形。上游
+        // 看的是 `s.sparedisks > 0`，即只有先前那枚 -x 令牌解析成非零才算；又因为 -x 只在
+        // CREATE 有 case（ReadMe.c:136-137 两个拼写都是 val 'x'，mdadm.c:629 只挂
+        // O(CREATE,'x')），level 令牌先于 -x 时这里才能命中，否则在解析期已经被
+        // validate_option_value 的 "x" 分支拦下。
+        let spare_precedes_level = matches!(
+            (
+                first_option_index(&self.raw, &["--spare-devices", "--spare-disks"], 'x'),
+                first_option_index(&self.raw, &["--level"], 'l'),
+            ),
+            (Some(spare), Some(level)) if spare < level
+        );
+        if spare_precedes_level
+            && mode == Mode::Create
+            && self
+                .option("--spare-devices")
+                .and_then(parse_num)
+                .is_some_and(|count| count > 0)
+            && matches!(level_number(level), 0 | -1)
+        {
+            return Err(RaidError::Command {
+                code: 2,
+                stderr: format!(
+                    "mdadm: raid level {level} is incompatible with spare-devices setting.\n"
+                ),
             });
         }
         Ok(())
@@ -2479,6 +2507,14 @@ struct IdentState {
     super_minor: bool,
     metadata: bool,
     raid_devices: Option<i64>,
+    /// mdadm.c:630 的 `if (s.sparedisks)`：非零才算已设，`--spare-devices=0` 之后再来一条
+    /// 不会触发 “set twice”。
+    spare_devices: Option<i64>,
+    /// mdadm.c:492 的 `s.level = map_name(pers, optarg)`，只统计更靠前的 --level 令牌。
+    /// `level_texts` 是同一批令牌的原始文本，供 “may only be set once”/“invalid raid level”
+    /// 两句重放用（见 "x" 分支的注释）。
+    level: Option<i32>,
+    level_texts: Vec<String>,
     /// mdadm.c:805 的 `if (configfile)`：`-c`/`--config` 只要成功给过一次就算已设。
     config: bool,
 }
@@ -2505,6 +2541,18 @@ fn ident_state(options: &BTreeMap<String, Vec<String>>) -> IdentState {
             .get("--raid-devices")
             .and_then(|values| values.last())
             .and_then(|value| parse_num(value)),
+        // mdadm.c:630/634：-x 的两道门都要读更靠前的令牌值，非法数字按“没设过”算
+        // （上游 parse_num 失败即 exit(2)，s.sparedisks/s.level 不会被写进去）。
+        spare_devices: options
+            .get("--spare-devices")
+            .and_then(|values| values.last())
+            .and_then(|value| parse_num(value))
+            .filter(|value| *value != 0),
+        level: options
+            .get("--level")
+            .and_then(|values| values.last())
+            .map(|value| level_number(value)),
+        level_texts: options.get("--level").cloned().unwrap_or_default(),
         config: options.contains_key("--config"),
     }
 }
@@ -2652,6 +2700,59 @@ fn validate_option_value(
             Err(RaidError::Command {
                 code: 2,
                 stderr: format!("mdadm: invalid number of raid devices: {value}\n"),
+            })
+        }
+        // mdadm.c:629-645：-x/--spare-devices 的三道解析期门，都是 exit(2)。顺序照上游：
+        // 先 `if (s.sparedisks)`（非零才算已设，文案带上次解析出的数字），再
+        // `s.level != UnSet && s.level <= 0 && s.level >= -1`（即 raid0/linear，与本次给的
+        // 数值无关，所以 `--level=0 --spare-devices=0` 同样出局），最后才是 parse_num
+        // （lib.c 的 parse_num 不许负数与非数字尾巴，`-2`/`1x` 都落这一句）。真值见
+        // VM g190 round4 的 sp-* 探针（§36.7）。
+        "x" if mode_before == Some(Mode::Create) => {
+            // mdadm.c:630-634：`if (s.sparedisks)` 只在非零时算已设，所以
+            // `--spare-devices=0 --spare-devices=1` 不会报 “set twice”。
+            if let Some(previous) = ident.spare_devices {
+                return Err(RaidError::Command {
+                    code: 2,
+                    stderr: format!("mdadm: spare-devices set twice: {previous} and {value}\n"),
+                });
+            }
+            // mdadm.c:488-497 的门重放：上游是单遍 getopt 循环，这两句必然早于后来的 -x
+            // 令牌；候选把它们放在 validate_level()（validate 期），不重放就会让
+            // `--level=bogus --spare-devices=junk` 报成 spare-devices 那一句。
+            match ident.level_texts.as_slice() {
+                [_, second, ..] => {
+                    return Err(RaidError::Command {
+                        code: 2,
+                        stderr: format!(
+                            "mdadm: raid level may only be set once.  Second value is {second}.\n"
+                        ),
+                    })
+                }
+                [text] if ident.level == Some(UNSET_LEVEL) => {
+                    return Err(RaidError::Command {
+                        code: 2,
+                        stderr: format!("mdadm: invalid raid level: {text}\n"),
+                    })
+                }
+                _ => {}
+            }
+            // mdadm.c:635-639：文案带的是数字级别（`s.level`，不是 optarg），且跟本次
+            // 给的数值无关。非法级别是 UnSet=0xfffe，落不进 `<= 0 && >= -1`。
+            if let Some(level) = ident.level.filter(|level| *level <= 0 && *level >= -1) {
+                return Err(RaidError::Command {
+                    code: 2,
+                    stderr: format!(
+                        "mdadm: spare-devices setting is incompatible with raid level {level}\n"
+                    ),
+                });
+            }
+            if parse_num(value).is_some() {
+                return Ok(());
+            }
+            Err(RaidError::Command {
+                code: 2,
+                stderr: format!("mdadm: invalid number of spare-devices: {value}\n"),
             })
         }
         // mdadm.c:1047-1064：ASSEMBLE 的 -b/--bitmap 在解析阶段就要能以 O_RDWR 打开，
@@ -3004,7 +3105,7 @@ const OPTION_VALIDITY: &[(&str, &[&str])] = &[
         ],
     ),
     // 上游对 AUTODETECT 没有任何 `case O(AUTODETECT, val)`，空名单让所有非豁免选项
-    // 都落到 mdadm.c:1183-1192 的 “not valid in auto-detect mode”。
+    // 都落到 mdadm.c:1185-1192 的 “not valid in auto-detect mode”。
     ("AUTODETECT", &[]),
 ];
 
@@ -4869,6 +4970,101 @@ mod tests {
             .to_string()
             .contains("mdadm: a RAID level is needed to Build an array."));
         assert!(parse(&create(&["--level=container"])).validate().is_ok());
+    }
+
+    /// mdadm.c:629-645（-x 的三门）与 mdadm.c:506-510（-x 在前、--level 在后）：上游是
+    /// 单遍 getopt 循环，两句拒绝文案不同形，必须按 argv 次序判定。
+    #[test]
+    fn spare_devices_and_level_gates_follow_argv_order() {
+        let create = |extra: &[&'static str]| -> Vec<&'static str> {
+            let mut args = vec!["--create", "/dev/md0"];
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&["/dev/sda", "/dev/sdb", "/dev/sdc"]);
+            args
+        };
+        for (args, expect) in [
+            // mdadm.c:635-639：-x 在后，文案是数字级别（s.level，不是 optarg）。
+            (
+                create(&["--raid-devices=2", "--level=0", "--spare-devices=1"]),
+                "mdadm: spare-devices setting is incompatible with raid level 0\n",
+            ),
+            (
+                create(&["--raid-devices=2", "--level=linear", "--spare-devices=1"]),
+                "mdadm: spare-devices setting is incompatible with raid level -1\n",
+            ),
+            // mdadm.c:635 排在 parse_num 之前，所以门与数值无关：--spare-devices=0 同样出局。
+            (
+                create(&["--raid-devices=2", "--level=0", "--spare-devices=0"]),
+                "mdadm: spare-devices setting is incompatible with raid level 0\n",
+            ),
+            // mdadm.c:506-510：-x 在前，文案是原始 optarg（别名 --spare-disks 同样命中）。
+            (
+                create(&["--raid-devices=2", "--spare-devices=1", "--level=0"]),
+                "mdadm: raid level 0 is incompatible with spare-devices setting.\n",
+            ),
+            (
+                create(&["--raid-devices=2", "--spare-disks=1", "--level=stripe"]),
+                "mdadm: raid level stripe is incompatible with spare-devices setting.\n",
+            ),
+            // mdadm.c:630-634：`if (s.sparedisks)` 非零才算已设，文案带上次解析出的数字。
+            (
+                create(&[
+                    "--raid-devices=2",
+                    "--level=1",
+                    "--spare-devices=1",
+                    "--spare-devices=2",
+                ]),
+                "mdadm: spare-devices set twice: 1 and 2\n",
+            ),
+            // mdadm.c:640-644：lib.c 的 parse_num 不许负数与非数字尾巴。
+            (
+                create(&["--raid-devices=2", "--level=1", "--spare-devices=1x"]),
+                "mdadm: invalid number of spare-devices: 1x\n",
+            ),
+            (
+                create(&["--raid-devices=2", "--level=1", "--spare-devices=-2"]),
+                "mdadm: invalid number of spare-devices: -2\n",
+            ),
+            // mdadm.c:488-497 的两道门在 getopt 循环里早于后来的 -x 令牌，候选的
+            // validate_level() 在 validate 期，所以靠 “x” 分支里的门重放保持次序。
+            (
+                create(&["--raid-devices=2", "--level=bogus", "--spare-devices=junk"]),
+                "mdadm: invalid raid level: bogus\n",
+            ),
+            (
+                create(&[
+                    "--raid-devices=2",
+                    "--level=raid1",
+                    "--level=raid5",
+                    "--spare-devices=junk",
+                ]),
+                "mdadm: raid level may only be set once.  Second value is raid5.\n",
+            ),
+            // -x 只在 CREATE 有 case（mdadm.c:629），BUILD 先被模式门拦下。
+            (
+                vec!["--build", "/dev/md0", "--level=0", "--spare-devices=1"],
+                ":option --spare-devices not valid in build mode",
+            ),
+        ] {
+            // 这两道门分别在 parse 期（-x）与 validate 期（--level），rejection() 合并两侧。
+            let error = rejection(&args).unwrap_or_else(|| panic!("{args:?} 应该被拒"));
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+            assert!(error.to_string().contains(expect), "{args:?} → {error}");
+        }
+
+        // 允许备盘的级别不受这两道门影响（三块盘刚好满足 raid-devices=2 + spare=1）。
+        for extra in [
+            ["--raid-devices=2", "--level=1", "--spare-devices=1"].as_slice(),
+            ["--raid-devices=2", "--spare-devices=1", "--level=mirror"].as_slice(),
+            ["--raid-devices=3", "--level=1", "--spare-devices=0"].as_slice(),
+        ] {
+            let outcome = parse(&create(&extra)).validate();
+            assert!(
+                outcome.is_ok(),
+                "{extra:?} 不该撞上 spare↔level 门：{:?}",
+                outcome.err()
+            );
+        }
     }
 
     #[test]

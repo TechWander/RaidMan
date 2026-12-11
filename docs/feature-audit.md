@@ -41,7 +41,7 @@ VM 192.168.122.191，Linux `7.0.0-44-generic`，参考二进制 `/sbin/mdadm.pro
 | g3 | CLI | `raidman-mdadm` 批量操作快捷方式（一次 `--manage` 多阵列） | 需外层 shell 循环 | 低：现有 `--scan` + 高级 CLI `raidman` 已覆盖多数批处理 | M | 不做：与上游语义分叉风险高于收益 |
 | g4 | 功能覆盖 | `--update`（super-minor/nopdl/rename/…） | 明确拒绝 | 中，但每个子动作语义各异且需离线设备 | L | **已落地**（v29–v31，审查时判为“不做”偏保守）：按 `super1.c:1502-1594` / `super0.c` 的 `update_superX()` 分派逐个复刻，含 `--update=metadata` 把 0.90 现造成 1.0；`revert-reshape` 两支（捷径 + 普通反转）本轮已关（见 24.4），只剩 cluster 专用的 `nodes` 报缺口（见 7.2） |
 | g5 | 功能覆盖 | 内部 write-intent bitmap（`--bitmap=internal`） | 仅接受 `none` | 中高（>100 GiB 设备上上游会自动启用，形成必然分叉） | L | **已落地**（v19–v20）：内部位图（1.x 与 0.90 的 `write_bitmap0`）+ 外部位图文件（`CreateBitmap` + `SET_BITMAP_FILE`）覆盖 create/build/grow/assemble，含 `--bitmap-chunk/--delay/--write-behind` 与 >100 GiB 自动启用 |
-| g6 | 功能覆盖 | `--detail-platform`、`--auto-detect`、cluster/PPL | 明确拒绝 | 低：依赖 Intel RST/BIOS RAID 与集群锁管基础设施，本项目不声称支持 external/cluster | L | 部分落地：`--auto-detect` 模式与 `--monitor` 的 AutoDetect 派发已按 `mdadm.c`/`Monitor.c` 实现；`--detail-platform`（IMSM 能力）、cluster/PPL 保持明确拒绝 |
+| g6 | 功能覆盖 | `--detail-platform`、`--auto-detect`、cluster/PPL | 明确拒绝 | 低：依赖 Intel RST/BIOS RAID 与集群锁管基础设施，本项目不声称支持 external/cluster | L | 部分落地：`--auto-detect` 模式与 `--monitor` 的 AutoDetect 派发已按 `mdadm.c`/`Monitor.c` 实现；`--detail-platform` 的**无固件退化面**已逐字复刻（第 34 节），仅 IMSM 能力展示（`print_imsm_capability()` + ahci 端口枚举）与 cluster/PPL 保持明确拒绝 |
 | g7 | CLI | `--help` 全文对齐上游 | 帮助文本为项目自写 | 低：只影响人工阅读，不影响脚本 | L | **已落地**：`crates/core/src/help.rs`（423 行）逐字转写 `ReadMe.c` 的 `Help`/`Help_*`/`OptionHelp`，按 `mdadm.c:1196-1206` 的 `mode_help[mode]` 派发，`-c --help` 特例走 `ReadMe.c:617-646`；parity 的 `help` 用例已逐字节一致 |
 
 ## 3. 本轮落地项的验证结果
@@ -233,6 +233,12 @@ raidman: 提示：native 后端要写 sysfs 并发 ioctl，请用 sudo 或以 ro
 | v60 | **668** | 0 | 3 | 0 | `--prefer`（29 节 `map_dev_preferred`）与 MANAGE `--re-add --update=devicesize/bbl/no-bbl/force-no-bbl`（29 节）落码；623 → **671** 例（+48）；harness 四处确定性/覆盖修正（见 8.2）后 0 FAIL |
 | v61 | **670** | 0 | 3 | 0 | 第 30 节两支：`--update=byteorder` 与 `--metadata` 的 argv 顺序依赖（mdadm.c:757 `case 'U'` 读 `c.metadata`）、`--assemble --scan` 下 super-user 门（1366）先于 scan 门（1458）；671 → **673** 例（+2 `assemble-byteorder-*`），构件 `79054e12…` |
 | v62 | **688** | 0 | 3 | 0 | 第 31 节六支：`--examine --brief` 的非块设备 O_DIRECT 门（`brief-examine-*`，4）、`--monitor` 启动 banner（`monitor-banner-*`，3）、`--monitor --increment=<非 1..99 整数>` 门（`monitor-increment-*`，4）、`--monitor` 重复 `--program/--mail/--delay/--pid-file` 的首值保留 + ignored 告警（`monitor-repeat-*`，4）、build `--verbose` 不再多打 `size set to`（`build-verbose`，1）、`--incremental --run --scan` 上游段错误的 KNOWN 登记（`inc-run-scan-known`，1）；673 → **691** 例（+18），KNOWN 3 → 3（新增 `PARITY-UPSTREAM-CRASH`、`query-inactive` 的 `PARITY-UPSTREAM-BUG` 仍无例命中），构件 `4d7e980c…` |
+| v64 | **702** | 0 | 3 | 0 | 第 32 节：`mdadm.conf` 的 `SYSFS` 行解析侧（`sysfs.c:1041-1101` 六条告警、规则表/属性表双头插）与唯一可达消费点（`Assemble.c:1212`）落码，`sysfs-*` 11 例入套件；691 → **705** 例，构件 `c2c6527e…` |
+| v65 | 701 | 0 | **1** | **3** | 第 33 节 0.90 加盘写侧落码后的首轮：两条 0.90 用例的 `.super` 换成新 `save_super0()` 逐字段比对，只剩 ctime/utime（两侧各自建阵的挂钟时刻）与 `array_uuid` 分叉；`stopbusy-manage` 撞上 `array_state` active/clean 的写回窗口（其余三张 `stopbusy-*` 全 SAME、rc 与文案逐字全等） |
+| v66 | **704** | 0 | **1** | 0 | 比较端两处确定性归一（`normalize_super` 折 ctime/utime；`stopbusy-stop`/`-stop-quiet`/`-manage` 把 active/clean 折成 `<running>`）后复跑归零；`inodom-90`/`manage-add090` 从 `PARITY-MANAGE-090` 翻成普通断言、该 marker 随之摘除，KNOWN 只剩 `grow-shrink`；仍 705 例，构件 `e5f9337a…` |
+| v67 | **746** | 0 | 0 | **1** | 收缩 reshape 第二批（`grow-shrink-nobk`/`-r5`/`-r0` 三支各带 `base-create`/`base-detail`/`stop`，共 12 例）与 external 拒绝面（`ext-*` 30 例，见 36.6）入套件，705 → **747** 例（+42；逐名比对 v66/v67 的用例集合：新增 42、移除 0）；`PARITY-GROW-SHRINK` 摘除后 KNOWN 归零；唯一 FAIL = `grow-shrink-nobk`，退码/stdout/stderr/sysfs 终态全等而盘上 `data_offset`/`data_size`/`new_offset`/`reshape_position` 四项不一致（见 35.8），构件 `e9648e9f…` |
+| v68 | **751** | 0 | 0 | **1** | `set_new_data_offset()` 快路落码后全量复跑，747 → **752** 例（逐名比对 v67/v68 的用例集合：新增 5、移除 0，新增的就是 `grow-shrink-nobk-r5` 一族的 `-base-create`/`-base-detail`/`-trunc`/本体/`-stop` 五例）；35.8 的那一项盘上几何缺口闭合——`grow-shrink-nobk` 转 PASS（`.state/parity-v68.txt:402`）；唯一 FAIL 是新增的 `grow-shrink-nobk-r5`（`.state/parity-v68.txt:400`），两侧 rc=1、终态全等，只 stderr 的设备名不同（`/dev/loop22` vs `loop19`）—— VM g195 用 strace 定位到 `sra->devs` 的 readdir 序与 `map_dev()` 全名两处候选自造，见 35.10 |
+| v69 | **752** | 0 | 0 | 0 | readdir 序与 `map_dev()` 全名两处修复后的全量回归（构件 `7b5ca17d…`），**752 例全绿**（0 FAIL / 0 KNOWN）：`grow-shrink-nobk-r5`（`.state/parity-v69.txt:400`）转 PASS，两侧 stderr 均为 `Cannot set new_offset for /dev/loop22`，所有其余 `grow-*` 例未被打回去，收缩族 21 例逐名全绿。套件 747 → **752** 例（逐名比对 v68/v69 的用例集合：新增 0、移除 0）——用例集本轮不变，FAIL 归零完全来自候选代码修正，见 35.10 |
 
 v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点创建、`udev_is_available()` 判定
 （udev.c:42，含 `MDADM_NO_UDEV`）与超级块 `name` 字段优先取名都已落码，`assemble-scan`、
@@ -248,7 +254,11 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 | `PARITY-UPSTREAM-BUG` | 本轮 `--query` 未激活节点两侧同为 rc=1；上游 134 只在它自己那侧的旧状态复现，不再作为边界 |
 | `PARITY-CREATE-EXISTING`/`PARITY-MEMBER-FLAGS`/`PARITY-MANAGE-TEST` | 各按 `Create.c:969` 的 ask 语义、成员标志同步、`Manage.c:1721-1729` 落码后转 PASS |
 
-唯一保留的已知边界是 `PARITY-GROW-SHRINK`：减少 `raid-devices`（RAID6→RAID5）不在范围内。
+v67 之后 parity 套件已无 KNOWN 标记（`PARITY-GROW-SHRINK` 连同其余 marker 的用例命中全部归零）。
+v67 的唯一 FAIL `grow-shrink-nobk` —— 不给 `--backup-file` 的 1.x 收缩在盘上成员几何上与上游
+不一致 —— 已随 `Grow.c:2478-2694` 快路的落码在 v68 转 PASS（见 35.8/35.9），收缩不再属于
+“范围外”那一档。v68 留下的唯一 FAIL 是同一支路里两个候选自造的细节（成员遍历序与报错设备
+名），已按 g195/g196 取证修复，parity-v69 全量回归确认 752 例全绿（见 35.10）。
 
 ## 5. 已知缺口与再评估条件
 
@@ -259,9 +269,12 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 | ~~`--incremental <dev>` 主链~~ | **已关闭**（本轮）：`Incremental.c:49-644` 的门序、5a/5b、`count_active`/`enough` 启动判定、`--export` 三行与退出码都已落码，`IncrementalScan()` 改按 `/run/mdadm/map` 遍历；真值见第 9 节 | container 分支（external metadata）仍在 7.1；POLICY 行的**生产端**与消费端的 `auto=` 已关闭（见第 12、13 节），`action=`/`domain=` 两支也已关闭（本轮，见第 25 节） |
 | ~~`--update` 各子动作~~ | **全部已关闭**（v29–v31 + 本轮）：1.x 的 `uuid/name/homehost/super-minor/resync-byte/ nopdl summaries` 与 0.90 的对应子动作、`metadata`（0.90→1.0 现造超级块）、`byteorder`、**`revert-reshape`**（两支全复刻，含 `--invalid-backup` 捷径与 `delta_disks` 的无符号比较，见 24.4）都已按上游文案与退出码落码；cluster 专用的 `nodes`/`home-cluster` 也已关闭（见第 28 节）；**MANAGE 侧的 `--re-add --update=devicesize/bbl/no-bbl/force-no-bbl` 四值也已关闭**（`apply_readd_devicesize`/`apply_readd_bbl` 复刻 `super1.c:1366-1427`/`1484-1495` 的三支，走 `update_super1`+`store_super` 落盘，见第 29 节）；本轮再把 `--update=byteorder` 与 `--metadata` 的互斥改为按 argv 顺序判定（上游 `mdadm.c:757` 在 `case 'U'` 处读 `c.metadata`，见 30.1） | 靠备份文件搬数据的 reshape 续做场景需要断电用例 |
 | ~~`--prefer=<子串>` 的显示名选择~~ | **已关闭**（本轮，见第 29 节）：`map_dev_preferred()`（`lib.c:276`）按 preferred 桶（`/dev/md/` 前缀或 `strstr(name,"/值/")`）取最短、命中不了回落 regular 最短的语义，已接进 `--detail`（含 `--brief`/`-v`/`--scan`）、`--query`、`--monitor`；VM g174 T1–T7 两侧逐字全等 | — |
-| 减少 `raid-devices` 的收缩 reshape | 明确拒绝，parity 唯一保留的 `PARITY-GROW-SHRINK` | 需要新的关键区备份/回滚语义与断电用例 |
-| 0.90 阵列的加盘（`--manage --add` 与 `--incremental` 备盘） | 读侧逐字全等（候选 `--examine` 能吃上游写的 0.90 盘），写侧只认 1.x 超级块样本，因此报“没有可用的 1.2 持久超级块”退 1；parity 登记 `PARITY-MANAGE-090`（`inodom-90`/`manage-add090`），域门由 `inodom-90-domain` 逐字钉住，见第 27 节 | 出现真需要 `add_to_super0` 写侧的场景（多盘扩容、故障盘替位），且已有断电与事件序用例 |
+| ~~减少 `raid-devices` 的收缩 reshape（CLI/sysfs 面）~~ | **已关闭**（本轮，见第 35 节）：上游从来没有一道“不支持收缩”的门，四支行为（`analyse_change()` 的中间形态、两道 spare 门、`Grow.c:3315-3323` 的 reduce 门、`Grow.c:1470-1476` 的 raid0 中间形态）已逐个转写进 `native.rs` 的 reshape 链；VM g194 的 33 例两侧对拼 31 IDENTICAL，parity 的 `grow-shrink`/`-r5`/`-r0` 三支从 KNOWN 翻成普通断言，`PARITY-GROW-SHRINK` 已摘 | 盘上几何那一半也在 parity-v68 闭上了：`grow-shrink-nobk` 转 PASS，四项几何两侧逐字相同（见下一行与 35.8/35.9）；同轮新增的 `grow-shrink-nobk-r5` 只剩 stderr 的设备名不同，已按 35.10 的 g195/g196 取证修复，parity-v69 已确认 752 例全绿 |
+| ~~不带 `--backup-file` 的 1.x 收缩 reshape：成员超级块几何（`data_offset`/`data_size`/`new_offset`/`reshape_position`）与上游不一致~~ | **已关闭**（parity-v68，见 35.8/35.9）：候选补上 `Grow.c:2478-2694` 的 `set_new_data_offset()` 快路后，`.state/parity-v68/mdadm-parity/{ref,candidate}/grow-shrink-nobk.super` 里四台成员的四项都是 `data_offset=198656`/`data_size=325632`/`new_offset=194560`/`reshape_position=262144`（v67 时候选还是 `4096/520192/0/0`），与 35.8 从 `super1.c:1019-1081` + `Grow.c:2437-2476` 反推的值逐字相同。上游公式链与候选此前的分岗原因保留在 35.8 | 收缩本身已不在缺口列，但两支仍不在保证范围：① `delta_disks < 0` 支（`grow-shrink-nobk-r5`）的报错设备名依赖 `sra->devs` 的 readdir 序与 `map_dev()` 全名，35.10 已修并拿 g196 两侧逐字全等钉住，parity-v69 已确认 752 例全绿；② VM 上内核从不拒那串 `new_offset` 写入（两侧都是 `EINVAL`），走不到 `Grow.c:3369-3381`，那两句回退文案仍只有行号依据 |
+| 0.90 阵列的 `--grow` reshape 族（`--size`/`--raid-devices`/`--layout`/`--chunk`/`--level`） | 候选在 `grow()` 里按 `major_version == 0` 整族拒掉（一句中文内部错误），而上游 0.90 带 `--backup-file` 能真做完收缩（g194 `r6-4-090b` 退 0、盘上 `Raid Devices : 3`），不带则退 1 报两行 `Cannot grow - need backup-file`（`r6-4-090n`） | 需要 super0 上的关键区备份/回滚语义（`reshape_prepare_fdlist`/`reshape_open_backup_file` 落在盘尾 64KiB 保留区旁）与半截中断的 `--continue`/`--update=revert-reshape` 断电用例；`--grow --array-size` 与 `--grow --bitmap` 两支已在 0.90 上落码，逐字真值与解除条件见 35.7 |
+| ~~0.90 阵列的加盘（`--manage --add` 与 `--incremental` 备盘）~~ | **已关闭**（本轮，见第 33 节）：读侧本就逐字全等，写侧已按 `add_to_super0()`（`super0.c:839-866`）+ `write_init_super0()`（`super0.c:921-949`）落码，盘表形状由 parity 新加的 `save_super0()` 以 `O_DIRECT` 逐字段比对；`PARITY-MANAGE-090` marker 连同 `inodom-90`/`manage-add090` 两条哨兵用例在 parity-v66 翻绿/摘除，域门仍由 `inodom-90-domain` 逐字钉住 | — |
 | `--create -v --force <busy>` 的元数据回退链（g178 M-L） | 上游 `Create.c`/`Examine.c` 先试 `Examine_super(devlist[i], ...)` 失败后 fallback to creation via node 行。候选仅 `--force` 进入创建，相关 `Fail to create mdX ... fallback to creation via node.` 两行未落（上一轮盘点报的 🔍-A/🔍-B1 另一半）。本批已先修 `--build -v` 多打 `size set to` 那一侧（见第 31.5 节） | 需先完成 M-L 现场探针（在 busy 的 loop上先 `mdadm --create --force` 两侧抓 stderr）与 `create_mddev`/sysfs `new_array` 接口小面，才能验证 fallback 文案 |
+| 没有残留 mddev 空壳的机器上 `--assemble` 会整体失败 | 候选照搬 4.3 `Assemble.c:1600-1601` 的无条件 STOP_ARRAY，而 mdfd 是本次 `new_array`/mknod 新建时，主机（kernel 7.0.0-30，stop 后 `/sys/block` 不留壳）会把 mddev 连 fd 一起销毁 → `failed to set array info …: No such device`；VM（7.0.0-44，壳长期滞留）同一条路径完全正常，所以不是内核代际问题，parity 也因每轮 `ensure_md_shell` 结构上隔开了这一支（见 32.5） | 出现真需要在“stop 即销毁 mddev”的机器上装配的场景；要收则按 mddev 是否本次新建来跳过那发 STOP_ARRAY，并与 g144 的残壳归因、`mddev` 生命周期一并重做 |
 | reshape 进度面板 / monitor 事件流（g1、g2） | 未实现；但 f4 的停滞记录与 f11 的速率序列已经把跨进程采样供出来了 | 下一轮优先：只差读侧聚合（时间序列 API）与前端订阅 |
 | grow 对“数据不搬”的级别变化仍跑完整 suspend/checkpoint 协议 | 每次 grow 多三次 `suspend_*` 写（实测 ~20ms，小于轮间噪声）；上游在 `backup_blocks == 0` 时早退 | 先有断电/断点恢复的专项用例（而不是只靠 parity）才值得改，见第 6 节第 6 条与 `docs/perf-comparison.md` 3.7 |
 | ~~集群位图（`--homecluster`/`--nodes`/`--update=nodes`/`--update=home-cluster`）~~ | **已关闭**（本轮，见第 28 节）：`write_bitmap1`/`write_bitmap0` 逐槽写、`is_bitmap_dirty`、`UOPT_NO_BITMAP` resync 推回、空间门（nodes>254 拒绝）、读侧 Cluster Name 输出都已落码；PPL/IMSM external 仍拒绝 | PPL 需内核 sysfs ppl 属性；IMSM external 依赖 metadata 容器语义 |
@@ -304,12 +317,14 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 | `--write-journal`、`--add-journal` | `Create.c`/`Manage.c` 的 journal disk 与 `mdopen.c` 的 devname 门 | `cli.rs:931-976` | 日志盘需内核 `journal/dev` 属性链，无真机验证 |
 | `--sparc2.2` | `mdadm.c:1041`（only allowed with --examine） | `cli.rs:931-976` | SPARC 超级块布局不在范围 |
 | `--write-zeroes` | `Grow.c` 的 reshape 前置清零 | `cli.rs:931-976` | 与关键区备份/断电恢复语义耦合，未有专项用例 |
-| `--metadata=imsm\|ddf\|gpt\|mbr` 的持久阵列 | `super-imsm.c`/`super-ddf.c`/`super-mbr.c`/`super-gpt.c` | `native.rs:4183`（`cli.rs:2437` 把它们解为 `i32::MIN`，保证报同一句文案） | external/container 不在项目范围；MBR/GPT 只做读侧识别（create 的盘检） |
-| `--detail-platform` | `Detail.c` 的 `platform_scan()`（需 IMSM metadata） | `native.rs:11741` | 依赖 Intel RST/BIOS RAID |
+| `--metadata=imsm\|ddf\|gpt\|mbr` 的持久阵列（容器本身） | `super-intel-43.c`/`super-ddf.c`/`super-mbr.c`/`super-gpt.c` | `native.rs` 的 `external_super_layout()`/`ExternalCreate`/`external_super_load()`/`probe_assemble_member()`/`zero_superblock()`（`cli.rs` 把它们解为 `i32::MIN`） | **拒绝面已逐字复刻**（create/examine/assemble/zero 四链 + ddf 的形状/逐盘两支 + `-x` 的三道解析期门，VM g190 四轮共 98 条探针、末轮 95 IDENTICAL，见第 36 节）；仍缺的是容器与子阵列语义本身——上游 `-e ddf --level=container` 真能建容器（`.state/g185/t2-up.txt:128-130`），候选拿中文缺口报而不是伪逐字。MBR/GPT 只做读侧识别（create 的盘检） |
+| ~~`--detail-platform`~~ | `Detail.c:823-867` 的 `Detail_Platform()`（4.3 已无 `platform_scan()` 这个名字）+ `super-intel.c:2753-2910` | `native.rs` 的 `detail_platform()`（17468）/`imsm_detail_platform()`（17374）/`imsm_export_detail_platform()`（17423） | **已逐字复刻无固件退化面**（VM g186 P1 的 97 探针两侧 md5 相同，见第 34 节）；仍报缺口的只有 IMSM 能力真存在时的能力展示与端口枚举 |
 | ~~`--udev-rules` 带 POLICY 行~~ | `policy.c:479` 的 `policyline` + `836` 的 `generate_entries` | `native.rs` 的 `udev_rules()`/`udev_rule_entries()` | **已实现**（本轮）：解析、门序、1022 截断、`.temp` 落盘全部逐字节对齐，真值见第 12 节 |
 | `--incremental --fail` 对 external 成员 | `Incremental.c` 的 container 分支 | `native.rs:12602` | 同上 |
-| linear 的在线加盘 | `Grow.c`（同样不把它当常规路径） | `native.rs:14649` | 保留拒绝而不是猜内核行为 |
-| 减少 `raid-devices` 的收缩 reshape | `Grow.c` 的 `delta_disks < 0` 路径 | parity `PARITY-GROW-SHRINK` | 需新的关键区备份/回滚语义与断电用例 |
+| ~~linear 的在线加盘~~ | `mdadm.c:1617-1628` 的 `Grow_Add_device()` | `native.rs` 的 `grow_add_linear_device()`（行号随改动漂移，按函数名定位） | **已实现**（第 20 节，VM g136/g137 的 s1–s3）：`--grow --add <dev>` 一块、两块、两次都是无输出退 0；`--add` 配其它几何变更仍按上游退 1（`--add cannot be used with other geometry changes in --grow mode.`），`--raid-devices`/`--size`/`--level`/`--chunk` 各按 s4–s9 的文案拒绝，parity `growlin-*` 钉住 |
+| ~~减少 `raid-devices` 的收缩 reshape（CLI/sysfs 面）~~ | `Grow.c:3315-3323`（reduce 门）、`1470-1476`（raid0 的 raid4 中间形态）、两道 spare 门 | `native.rs` 的 `grow_analyse_problem()`/`raid0_takeover_shape`/容量门段 | **已关闭**（本轮，见第 35 节）：四支行为逐个按上游文案与门序落码，VM g194 的 33 例两侧对拼 31 IDENTICAL，parity 的 `grow-shrink` 族不再挂 `PARITY-GROW-SHRINK`；盘上几何那一半在 parity-v68 闭合（下一行） |
+| ~~不带 `--backup-file` 的 1.x 收缩：`set_new_data_offset()` 快路~~ | `Grow.c:2478-2694`（四支 + E2BIG 重试 + 首盘 ENOENT/E2BIG 回落）、`2437-2476`（`choose_offset`）、`super1.c:1019-1081`（`space_before`/`space_after`）、`3337-3339`（`sysfs_read(GET_DEVS|GET_OFFSET|…)`，`sra->devs` 的 readdir 序在 `sysfs.c:284-350`）、`3346-3400`（`case 0` 免备份直接起 reshape） | 候选已落码：`reshape_set_new_data_offset()`/`reshape_choose_offset()`/`super1_member_space()`/`sysfs_dev_readdir_order()`/`member_map_dev()`/`ReshapeFinisher` 六组站点（逐字行号对照见 35.9/35.10） | **已关闭**（parity-v68，见 35.8/35.9）：`grow-shrink-nobk` 转 PASS，盘上四项几何与上游逐字相同。v68 剩下的 `grow-shrink-nobk-r5` 分歧（readdir 序 + `map_dev()` 全名）已按 35.10 修并拿 g196 两侧逐字全等钉住，parity-v69 已确认 752 例全绿；`Grow.c:2535-2553` 的 `--data-offset` 显式支与 `3369-3381` 的 `EINVAL` 回退文案仍不在保证范围 |
+| 0.90 阵列的 `--grow` reshape 族 | `Grow.c:2524-2530`（`space_before`/`space_after` 全 0 → `fallback: return 1`）+ `Grow.c:3444-3459` 的备份门 | `native.rs` 的 `grow()` 里 `info.major_version == 0` 那一支 | 收缩的 CLI 面已关闭（上一行），但 `Grow.c:2522-2528` 的“metadata 不支持 data_offset 变更 → 回落备份”仍需要在候选里显式复刻；另外 super0 的关键区备份语义未落，逐字真值与解除条件见 35.7 |
 
 ### 7.2 解析期接受、执行期不分派（下一轮最应该收的口子）
 
@@ -323,12 +338,27 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 | `udev_block()` / `udev_unblock()` 的 `/run/mdadm/creating-<devnm>` | `udev.c:165`/`188`（**无 libudev 依赖**，只是一个 `O_CREAT\|O_RDWR, 0600` 的锁文件）；调用点 `mdopen.c:339`/`348`/`372`，配对 `Create.c:1032`/`1325`/`1331` | **已关闭**：`native.rs:6464-6520` 单槽语义与三处删除点都已复刻，parity 的 `snapshot_creating()` 把它拍成可比文件；`mdopen.c:173` 的“udev 不在位时 block_udev 归零”也在内 |
 | `udev_wait_for_events()` | `udev.c:123`，调用点 `Monitor.c:364` | 不做：需 libudev；上游 `NO_LIBUDEV` 下自己也只是 `sleep` |
 | `--assemble --scan` 与 super-user 门的先后 | `mdadm.c:1366-1371` 的 euid 门在 1458-1466 的 `--update`/`--backup_file` scan 门之前 | **已关闭**（本轮，见 30.2）：`native_dispatch` 的 scan 预检门曾抢在 `validate()` 之前，非 root 下会先报 “not meaningful with a --scan assembly.” 而不是 “must be super-user”；现用 `cli.rs` 新增的 `super_user_denied()` 把预检门限定为只在 super-user 门能过（root）时才进，root 路径逐字节不变 |
+| `mdadm.conf` 的 `SYSFS` 行 | `config.c:910-911` → `sysfsline()`（`sysfs.c:1041-1101`）；消费端只有 `sysfs_rules_apply()`（`sysfs.c:989-1015`），可达调用点只有 `Assemble.c:1212` | **已关闭**（本轮）：解析侧六条 pr_err 逐字复刻（与本机 mdadm 4.5 在 20 份配置上逐字节对拼全等），规则表与属性表都按上游头插存序；消费侧挂在 `reopen_md_array()` 之后、“has been started” 之前，`name=` 比 `mddev` 原拼写、`uuid=` 比裸 `memcmp(int[4])`（含它的端序怪癖）、真写失败静默（4.3 的 `sysfs_set_str` 只 `dprintf`）。取证见第 32 节；写侧已在 VM 两侧对拼十例全等（具名阵列的 `name=` 命中链），并已固化成 `scripts/mdadm-parity.sh` 的 `sysfs-*` 用例族 |
 
-### 7.3 不链进 mdadm 的上游程序（不属于兼容入口范围）
+### 7.3 不链进 mdadm 主体的上游程序（判定：不在复刻目标内）
 
-`raid6check`、`test_restripe`（`restripe.c` 自带的 `main`）、`swap_super`、`probe_roms` 在
-`Makefile:203`/`242` 里是独立二进制，部分发行版默认不装。候选不声称兼容这些命令，也不把
-它们的输出塞进 `raidman-mdadm`。
+本轮逐个读上游 `Makefile`（mdadm-4.3 tag，`git.kernel.org` plain 拉取后逐行比对）与
+源码，结论是这四个名字**都不是 `mdadm` 的子命令或选项**，它们不参与
+`mdadm.c` 的 argv 解析，因此不在候选的兼容入口面里：
+
+| 程序 | 上游构建站点 | 实际形态 | 不复刻的理由 |
+|---|---|---|---|
+| `raid6check` | `Makefile:203`（只在 `everything` 里）+ `242-243`（`raid6check : raid6check.o $(CHECK_OBJS)`） | 自带 `main()`（`raid6check.c:522`），argv 是 `raid6check <md> <start_stripe> <length> [autorepair]` 或 `… repair <stripe> <slot1> <slot2>`；靠 `sysfs_set_num(suspend_lo/suspend_hi)`（`raid6check.c:147-157`）冻住一条带，再直接读成员盘重算 P/Q | 它是“运行中的 raid6 阵列上逐带校验/修复”的独立工具，语法与 `mdadm` 无关；候选的等价能力是 `--check`/`--repair` 的一致性巡检 + 第 15 节的 raid6 repair，不承担按条纹号定点修复的 argv 契约 |
+| `test_stripe`（旧文档误作 `test_restripe`） | `Makefile:203` + `236-237`：`test_stripe : restripe.c xmalloc.o mdadm.h` → `$(CC) … -DMAIN restripe.c` | `restripe.c` 的 `main` 开关版，拿它当“脱库搬数据”的手工重塑验证件 | 上游自己就只在 `everything`/`test`（`Makefile:332`）里造它，`install` 不装。链进 `mdadm` 主体的只有 `geo_map()`/`save_stripes()`/`restore_stripes()`（见 7.4），那三个函数的职责候选已覆盖 |
+| `swap_super` | `Makefile:203`/`205`/`338`（`clean` 列表），无显式规则，靠隐式链接 `swap_super.o` | 几十行的字节序翻转玩具：`BLKGETSIZE` → `MD_NEW_SIZE_SECTORS` 处读 4K → 逐 4 字节 swap 再写回；源码开头的注释就是 “Don't use this on a real array, use mdadm.” | 上游明示不是生产工具，且只认 0.90 的盘尾保留区；它的正确性没有可对照的上游行为契约 |
+| `probe_roms` | `Makefile:172-173`（在 `OBJS` 里）与 `186`（在 `MON_OBJS` 里） | **4.3 里不是独立程序**：`probe_roms.c` 没有 `main()`，只导出 `probe_roms_init()/probe_roms()/scan_adapter_roms()`，`mmap(/dev/mem, 0xc0000..0xf0000)` 扫 ISA 阴影区的 option ROM | 它是 `--detail-platform` 背后的 IMSM 固件枚举器，被 `platform-intel.c` 调用。候选在该入口上复刻的是**退化行为**（无固件时的文案与退出码，见第 34 节），扫描实现改用 `/sys/bus/pci/devices/*/optionrom`，因此没有“复刻 `probe_roms` 程序”这回事 |
+
+VM 侧的发行版事实（`192.168.122.191`，`mdadm - v4.3 - 2024-02-15 - Ubuntu 4.3-1ubuntu2.1`）：
+`dpkg -L mdadm` 的可执行文件只有 `/sbin/mdadm` 与 `/sbin/mdmon`，`command -v` 对四个名字
+全部报缺——上游 `Makefile` 的 `install:`（`278-293`）确实只装 `mdadm`/`mdmon` 加 man/udev/
+systemd 件。所以候选不声称兼容这些命令，也不把它们的输出塞进 `raidman-mdadm`；
+若将来要交付 raid6 定点校验，应当是新命令面（自己的 argv 与用例），而不是把
+`raid6check` 的语法塞进 `mdadm` 兼容层。
 
 ### 7.4 `restripe.c` 的真实链接面（更正 “restripe 未实现” 的旧说法）
 
@@ -338,20 +368,21 @@ v14 之后命名差异已经不再是已知边界：`/dev/md/<name>` 的节点�
 组件容量变更（`Component size change is not supported for RAID0`），候选在同一位置拒绝。因此
 候选已覆盖 `restripe.c` 在 mdadm 路径上的职责，无需引入独立 restripe 实现。
 
-## 8. 最终验证基线（2026-12-09）
+## 8. 最终验证基线（2026-12-10）
 
-构件：`target/release/raidman-mdadm` md5 `4d7e980c55960f3620af2d997cbabaa4` /
-sha256 `c4923bb35ccf80e37c40a6133de7b15bf192b1a7780fade57725c4168d49a072`；
-`target/release/raidman` md5 `b3e44f671cc765fab5a7af60533bc03a` /
-sha256 `a4aa1cc204d1b080053f2da8a8c57cfd04fdc755d3b9e96f31f89647b142dd8d`。
-本批全量 parity-v62 与 g178 取证跑的就是这两个文件（VM
-`/tmp/raidman-mdadm`，部署后 md5 回校一致为 `4d7e980c…`）；上一基线
-构件是 `79054e12…`（第 30 节 `--update=byteorder` argv 顺序与 `--assemble --scan`
-super-user 门序），本批在其上落第 31 节六支后重编译得到 `4d7e980c…`（`cargo build
+构件：`target/release/raidman-mdadm` md5 `e5f9337a93884a1bb1a63b6bced7ccdd` /
+sha256 `f9a70ea5334a2baa6caa74ff20a684e20e41d189fe357e2b3a1c15cb1e1fa1a6`；
+`target/release/raidman` md5 `516c9d6db2d2d2ebbf67cd55af6672f0` /
+sha256 `499ac88dd93fef12b783e556dce2bda3f95819124ceeb8e79936232539bcf731`。
+本批全量 parity-v66 与 g179–g181 取证跑的就是这两个文件（VM
+`/tmp/raidman-mdadm`，部署后 md5 回校一致为 `e5f9337a…`）；上一基线
+构件是 `4d7e980c…`（第 31 节六支），`c2c6527e…` 是第 32 节 `SYSFS` 批次的构件，
+本批在其上落第 33 节的 0.90 加盘写侧与 manage 冻结核验后重编译得到 `e5f9337a…`（`cargo build
 --workspace --release` 可复现）。bench-v23 的样本仍是更早构件所测：本批六支都只
 影响 examine-brief 的 O_DIRECT 打开、monitor banner/range/重复赋值、build `--verbose`
 的 `size set to` 抑制与 `--incremental --run --scan` 的 KNOWN 登记，不在 bench 任何
-热点循环里，故 bench 场景行为等价、下表计数原样沿用。
+热点循环里，故 bench 场景行为等价、下表计数原样沿用；第 32–33 两批同理：`SYSFS` 只在
+`start_array` 里多一处属性写，0.90 写侧只在 `super0` 阵列上分派，也不在这些热点场景上。
 上一版基线记的是 parity-v51（构件 `a19bee86…`）与 bench-v22。`a19bee86…` 之后落的是 reshape
 批次（第 24 节）与 POLICY/集群位图批次（第 25–28 节）：`Grow_restart` 的盘尾备份还原扫描与失败汇总两行、`start_array` 的
 `Need a backup file` 门（含 revert 补句）、`--update=revert-reshape` 两支（含 `delta_disks` 的
@@ -360,18 +391,20 @@ super-user 门序），本批在其上落第 31 节六支后重编译得到 `4d7
 修正与新用例族（`res-*` 19、`incres-*` 5、`clu-*` 20、`flo-*` 9 等）。用例集从 **551** 涨到
 **623**（+72）；第 29 节再加 `--prefer`（`prefer-*` 6 例）与 MANAGE `--re-add --update` 四值
 （`readd-devicesize-*`／`readd-bbl-*`／`readd-nobbl-*`／`readd-forcenobbl-*`／`readd-force-active-*`
-族共 42 例），用例集到 **671**（+48，仍未删旧例）；第 30 节再加 `assemble-byteorder-first`／`assemble-byteorder-meta-first` 2 例，用例集到 **673**；第 31 节再加 `brief-examine-*` 4／`monitor-banner-*` 3／`monitor-increment-*` 4／`monitor-repeat-*` 4／`build-verbose` 1／`inc-run-scan-known` 1，用例集到 **691**。
+族共 42 例），用例集到 **671**（+48，仍未删旧例）；第 30 节再加 `assemble-byteorder-first`／`assemble-byteorder-meta-first` 2 例，用例集到 **673**；第 31 节再加 `brief-examine-*` 4／`monitor-banner-*` 3／`monitor-increment-*` 4／`monitor-repeat-*` 4／`build-verbose` 1／`inc-run-scan-known` 1，用例集到 **691**；第 32 节再加 `sysfs-*` 11 例，用例集到 **705**；第 33 节不新增案例，只把 `inodom-90`/`manage-add090` 从 KNOWN 翻成逐字断言并给它们补上 `save_super0()`。
 
 - 全量门禁：`./scripts/test-all.sh` 退出码 **0**——
-  `cargo fmt --all -- --check` 干净 → `cargo test --workspace --all-targets` **306 passed（core）+
+  `cargo fmt --all -- --check` 干净 → `cargo test --workspace --all-targets` **315 passed（core）+
   6 passed（server）**、**零告警** → 前端 typecheck/vitest（6 文件 19 例）/build →
   `cargo build --workspace --release`（**零告警**）→ `scripts/cli-compat.sh` **217 项**
   （本批非 root 与 VM root 各跑一遍，同为 217）+ `scripts/cli-hints.sh` **4 项** → API E2E
   **45 项检查**。
-- parity 全量（VM，同机上游 4.3）：**691 案例 = 688 逐字节/语义一致 + 3 KNOWN + 0 FAIL + 0 未分类
-  格式差异**（KNOWN 仍是 `grow-shrink`／`inodom-90`／`manage-add090`，新登记的上游段错误 `inc-run-scan-known`（`PARITY-UPSTREAM-CRASH`）无例命中，因候选有意不复制崩溃），产物 `.state/parity-v62.txt`、
-  `.state/parity-v62/report.md`。`force-r6d-run.recovery` 两侧仍都是
-  `yes`（第 22 节）。本批新增六支用例纳入严格比较（见第 31 节）。
+- parity 全量（VM，同机上游 4.3）：**705 案例 = 704 逐字节/语义一致 + 1 KNOWN + 0 FAIL + 0 未分类
+  格式差异**（KNOWN 只剩 `grow-shrink`；`inodom-90`／`manage-add090` 已随第 33 节的写侧落码翻绿，
+  `inc-run-scan-known`（`PARITY-UPSTREAM-CRASH`）登记的仍是上游那条段错误，本轮两侧同为 rc=0 静默、
+  无例命中），产物 `.state/parity-v66.txt`、
+  `.state/parity-v66/mdadm-parity/report.md`。`force-r6d-run.recovery` 两侧仍都是
+  `yes`（第 22 节）。本轮新增的用例全部纳入严格比较（第 32 节 `sysfs-*` 11 例、第 33 节两条 0.90 用例的逐字段盘表）。
 - 效率对比（同机、同 loop、热缓存、同轮交替 A/B、**每场景 15 轮**取中位数，CSV
   `.state/bench-v23.csv`，300 个样本、`rc!=0` 为 0）：
 
@@ -782,7 +815,7 @@ PART-POLICY 的 `auto=` 是死字：`pol_merge_part()`（`policy.c:313-353`）�
 
 ### 13.4 顺带接上的两个上游细节
 
-- **`no RAID superblock on %s` 不是无条件打的**。`Assemble.c:296-305` 的次序是
+- **`no RAID superblock on %s` 不是无条件打的**。`Assemble.c:295-305` 的次序是
   `guess_super()` 为空 → `no recogniseable superblock on %s`；否则
   `(tst->ignore_hw_compat = 0), load_super(…)` 返回非 0 才打
   `no RAID superblock on %s`。候选先前把两句当成一对总是连打，probe 链已改成只在
@@ -1932,6 +1965,10 @@ Spare 1`、`this 2 7 21 2 spare /dev/loop21`、`disks[] = active sync / faulty r
   `inodom-90`（incremental 支）与新增的 `manage-add090`（`--manage --add` 直给支）进 known 表当
   哨兵，写侧补齐后两条自己翻绿；域门另由 `inodom-90-domain` 逐字钉住，不随边界放行。
 
+> **本节的“写侧未接”已被第 33 节取代**：0.90 加盘的写侧已按 `add_to_super0()`/`write_init_super0()`
+> 落码，`PARITY-MANAGE-090` marker 连同 `inodom-90`/`manage-add090` 两条哨兵用例在 parity-v66
+> 一并摘除/翻绿。本节保留 g166 的读侧取证与当初判定工作量所需的行号。
+
 ## 28. 集群位图：`write_bitmap1` 逐槽写、`is_bitmap_dirty` 与 `UOPT_NO_BITMAP` 的 resync 推回（VM g171–g173）
 
 本节关掉第 5 节里 “集群（`--homecluster`/`--nodes`）明确拒绝” 的最后一块。上游的 cluster-md
@@ -2157,4 +2194,904 @@ mdadm: Monitor using program <prog>
 
 - 5 模式扫一遍：`--assemble`/`--grow`/`--manage`/`--misc`/`--query`/`--incremental` 的 g178 探针未发现新差异；`AUTODETECT` 与候选语义等价；`MemberUpdate::Gap` 分支未新增覆盖需求。
 - 🔍-A（`--create -v --force <busy>` 的 fallback to creation via node）：M-L 现场依赖 busy 盘的 `Examine_super` 失败链、`create_mddev` 与 sysfs `new_array` 接口小面；本批不伸，登记 §5 已知缺口，下一批专项处理。
+
+## 32. `mdadm.conf` 的 `SYSFS` 行：解析侧逐字复刻、消费侧挂在 start_array（本轮）
+
+`config.c:904-916` 的 keywords 表里，`SYSFS` 是唯一一个“行函数自己报错、但候选既不解析也不消费”的配置项：
+`MAILADDR`/`MAILFROM`/`PROGRAM`/`HOMEHOST`/`HOMECLUSTER`/`MONITORDELAY` 那几支（`config.c:762-836`/`864-870`/`912-915`）
+确实一句 `pr_err` 都没有，静默丢弃是上游本相；而 SYSFS 交给 `sysfsline()`，一个函数带六条 `pr_err`。所以本轮
+收口之前，写了 `SYSFS` 的机器上候选既不出告警也不改内核属性，属于“看起来像兼容、实际两个方向都缺”。
+
+### 32.1 解析侧：`sysfsline()` 的六条告警与两份头插（`sysfs.c:1041-1101`）
+
+逐条实测（`mdadm --assemble -c <conf> /dev/md/nosuch /dev/null`，告警都排在 “must be super-user” 之前，非 root 也可见）：
+
+| 形态 | 上游行为 | 候选复刻 |
+|---|---|---|
+| `name=<值>` | 必须 `strncmp(devname, DEV_MD_DIR, DEV_MD_DIR_LEN)`，即 `/dev/md/` 开头（`mdadm.h:115-116`）；否则 `mdadm: %s is an invalid name for an md device - ignored.`（`sysfs.c:1047-1057`） | `DEV_MD_DIR` 前缀判定，同一句文案；`NAME=` 大小写无关（`strncasecmp`） |
+| 第二个 `name=` | 只报新值、不覆盖旧值：`mdadm: Only give one device per SYSFS line: %s`（`sysfs.c:1049-1052`） | 同 |
+| `uuid=<值>` | `parse_uuid()` 且非全零才置 `uuid_set`（`sysfs.c:1060-1070`），否则 `mdadm: Invalid uuid: %s`；已 set 之后的第二个只报错不再解值（连 `zz` 都照打） | `sysfs_rule_uuid_words()` 复用 `parse_uuid` + 全零归 `None`；两支文案同 |
+| `attr=value` | 无等号或值为空 → `mdadm: Cannot parse "%s" - ignoring.`（`sysfs.c:1074-1079`）；值取等号后全部、属性名取等号前 | `split_once('=')` + 非空判定，同 |
+| 行内属性顺序 | `prop->next = sr->entry; sr->entry = prop;` 头插（`sysfs.c:1087-1088`）→ 遍历序是词序倒序 | `rule.entries.reverse()` |
+| 整行顺序 | `sr->next = sysfs_rules; sysfs_rules = sr;` 头插（`sysfs.c:1099-1100`）→ 文件倒序 | `notes.sysfs.reverse()` |
+| 无身份的行 | 既没 `name=` 又没有效 `uuid=` → 整行作废 `mdadm: Device name not found in sysfs config entry - ignoring.`（`sysfs.c:1093-1098`） | 同，且不进规则表 |
+
+关键字只认 `SYS` 前缀（`config.c:910-911` 与其余关键字同样用 `strlen(keyword)` 比），所以 `SYSX foo` 落到
+“unrecognised” 那一支而不是 SYSFS；`sysfs uuid=aa` 这种小写关键字 + 非法 uuid 的组合则出 `Invalid uuid` +
+整行作废。20 份配置（`.state/sysfs-parity.sh`，覆盖上表每一支加上空值、多等号、带引号含空格的值、`SYSFS` 光杆
+行）与本机 mdadm 4.5 逐字节对拼全部 SAME。
+
+### 32.2 消费侧只有一处可达（`Assemble.c:1212`）
+
+`sysfs_rules_apply()` 在上游有四个调用点：`Assemble.c:1130`/`1212`/`2219` 与 `Incremental.c:482`。前三者里
+1130 与 2219 都在 container/external 分支（`Assemble.c:2219` 属 `assemble_container_content`），`Incremental.c:482`
+同理在容器路径上——候选不支持 external 元数据，这三条永远不可达。唯一能走到的是 `start_array()` 里
+`rv = ioctl(mdfd, RUN_ARRAY, NULL)` 成功、`reopen_mddev(mdfd)` 丢掉 O_EXCL 之后、`“%s has been started with …”` 之前
+那一行，所以候选也只在 `assemble_scoped()` 的对应位置挂一次：`reopen_md_array()` 之后 `messages.push(...)`，
+排在启动提示与后续的 `re-add`/`stripe_cache_size`/`repair` 之前。`Create.c`/`Build.c`/`Manage.c`/`Grow.c`/
+`Monitor.c`/`mdopen.c` 都不调 `sysfs_rules_apply`，候选没有多加挂载点。
+
+`sysfs_rules_apply_check()`（`sysfs.c:951-987`）的三个细节一并落码：两条路径各自 `snprintf` 进
+`char[MAX_SYSFS_PATH_LEN]`（`sysfs.c:31` 的 120，判的是“一共会写多长”，超限即失败）；目录串 `/sys/block/<sys_name>/md/`
+已带尾斜杠却又按 `"%s/%s"` 拼接，于是属性路径是**双斜杠**（realpath 不吃斜杠个数，主机实测的 4.5 报错文本里就能
+看到这个 `md//array_state`）；放行条件是 `strncmp(resolved_dir, resolved_path, strnlen(resolved_dir, PATH_MAX)) == 0`，
+即纯字节前缀、不做分量对齐。
+
+### 32.3 端序陷阱：`uuid=` 比的是裸 `memcmp(int[4])`
+
+`sysfs.c:996-1002` 只在没有 `uuid_set` 时才看 `name=`，有 uuid 就 `memcmp(dev->uuid, rules->uuid, sizeof(int[4]))`，
+**不走** `same_uuid(..., st->ss->swapuuid)`。两个来源因此在字节序上不对齐：
+
+- `rules->uuid` 来自 `parse_uuid()`（`uuid.c:83-112`）：每组八个十六进制位按数值累积，首字符落最高位，所以
+  `int[4]` 的内存镜像是“每组反转一次的文本字节”。
+- `content->uuid` 来自 `uuid_from_super1()`（`super1.c:961-968`，磁盘 16 字节原样 memcpy）或 `uuid_from_super0()`
+  （`super0.c:397-411`，直接取四个 `set_uuid` 字）；而 super1 的 uuid 打印（`super1.c:345`/`642`/`692`/`859`/`874`）打的
+  是磁盘字节序，super0 的打印（`%08x` 逐字）打的是字值。
+
+于是一条可复用的不变式：**能匹配上的 `uuid=` 拼写永远等于内核 `/sys/block/<dev>/md/uuid` 按四个字节一组反序后的
+`%08x:%08x:%08x:%08x`**（内核那块内存与 `mdinfo.uuid` 同形）。小端上它在 1.x 恰好等于 `/run/mdadm/map` 行的写法、
+不等于 `--examine`；在 0.90 上恰好等于 `--examine`、不等于 `md/uuid`。主机实测（kernel 7.0 / mdadm 4.5，探针
+`.state/sysfs-host/probe.sh`、`.state/sysfs-host/probe90.sh`）两支都过：
+
+| 阵列 | `md/uuid`（%pU） | 触发 pr_err 的 `uuid=` | 不触发 |
+|---|---|---|---|
+| 1.2 raid5 | `d3e304a0-c88e-fda8-c57b-28529005ea93` | `a004e3d3:a8fd8ec8:52287bc5:93ea0590`（map 行，同时实测真把 `stripe_cache_size` 写成 1024） | `d3e304a0:…`（`--examine`/`md/uuid` 原样） |
+| 0.90 raid1 | `94856aca-3ea2-b8aa-f04c-c316d72ba737` | `ca6a8594:aab8a23e:16c34cf0:37a72bd7`（= `--examine` 那行） | `94856aca-…`（`md/uuid` 原样） |
+
+候选的 `array_uuid` 对两类元数据恰好都是“`int[4]` 的小端内存镜像”（1.x 取磁盘 16 字节，0.90 由
+`Super0::uuid_bytes()` 逐字 `to_le_bytes`），所以消费侧只需一次 `map_superblock_uuid()` 换算，不必按元数据分流。
+上游这个怪癖**照搬**，与 `PARITY-UPSTREAM-BUG` 的既有惯例一致：修它等于让候选在真实 mdadm 报错的机器上静默成功。
+
+### 32.4 落码与验证
+
+- `superblock.rs`：导出 `pub const CONF_SYSFS: usize = 11;`（`config.c:910-911` 在 keywords 表里的下标）。
+- `native.rs`：`ConfNotes.sysfs: Vec<SysfsRule>` 存头插后的遍历序；`SysfsEntry`/`SysfsRule`/
+  `sysfs_word_value()`/`sysfs_rule_uuid_words()`/`conf_sysfsline_notes()` 是解析侧，
+  `sysfs_rule_writable()`/`sysfs_rules_apply()`/`apply_sysfs_rules()` 是消费侧；`assemble_scoped()` 在
+  `reopen_md_array()` 之后挂钩一次。`conf_load()` 不额外读配置（`create_mddev` 早已 `conf_get_create_info()`）。
+- 单测 2 支：`sysfs_config_line_warns_per_word_and_drops_identity_less_lines`（六条文案 + 关键字前缀 +
+  大小写 + 留行/废行）、`sysfs_rules_apply_follows_head_inserted_order_and_uuid_precedence`（文件倒序 +
+  行内倒序 + uuid 压过 name + `--examine` 拼写在 1.x 上不命中 + 不匹配静默 + 空属性行无输出）。
+- 全量回归：`cargo fmt --all --check`、`cargo test --workspace --all-targets`（309 core + 6 server）、
+  `scripts/cli-compat.sh`、`scripts/cli-hints.sh` 全绿。
+- **写侧已两侧取证**（VM，上游基线 `mdadm - v4.3` / kernel 7.0.0-44；探针 `.state/vm-g179-sysfs.sh` +
+  运行器 `.state/g179-run.sh`）：十个用例全 SAME，并已把这族固化进 `scripts/mdadm-parity.sh`
+  （`revgroups()`/`sysfs_asm()` + `sysfs-uuid-kern`/`sysfs-uuid-rev`/`sysfs-write`/`sysfs-order`/`sysfs-ro`/
+  `sysfs-name-miss`/`sysfs-identity`/`sysfs-parse-warn`）——parity-v64 跑完 **705 例全绿**（11 条 `sysfs*`
+  均 PASS，3 KNOWN + 1 PARITY 的既有边界不变）。落盘的两侧样本：
+
+  ```
+  mdadm: SYSFS: failed to write '7' to 'nosuchattr'
+  mdadm: /dev/md/g179home has been started with 3 drives.
+  ```
+
+  即 `pr_err` 确实排在启动提示之前；`name=` 命中命令行那串 mddev、`name=/dev/md/other` 不命中；
+  1.2 上 `uuid=<反组>` 命中而 `uuid=<%pU 原样>` 不命中（parity 的 `sysfs-uuid-rev` 出了 `pr_err`、
+  `sysfs-uuid-kern` 没有，就是这一对把方向钉住的），0.90 方向相反（VM 实测
+  `md/uuid=a85c6c40-97fa-7731-b56f-a33891f70fd8` 不命中、`--examine`/反组 `406c5ca8:3177fa97:38a36fb5:d80ff791`
+  命中，与 32.3 的不变式对得上）；`stripe_cache_size=8192` 两侧都真写进了内核（静置快照 8192）；
+  两行 × 两词的 `pr_err` 序两侧都是 c、a、b；`array_state=readonly` 两侧都静默（同时确认基线是 4.3）；
+  `sysfs-parse-warn` 一份配置里嵌七行各踩一类非法形，十句告警按**文件读取序**逐行打出（头插只作
+  用在上文的遍历序上，不影响解析期的报错顺序，32.1 的表格正是这两序分开写的），候选逐字全等。
+- 探针首版踩过一个**假绿**坑，记在这里当取证纪律：为了计时跑了 `udevadm control --stop-exec-queue`，
+  `--create` 因此打 “timeout waiting for /dev/md/g179home”、节点没建，后续 `--stop` 全部失败，md127 从头
+  挂到尾，八个 pair 两侧都是 “/dev/loopNN is busy - skipping” rc=2 —— 看着全 SAME，实际一次都没进
+  `start_array`。所以凡拿 `--assemble` 的输出当证据，必须先断言阵列真的起来了（`has been started` 或
+  mdstat 非空）才允许算 SAME，否则记 INVALID；`--stop` 之后还要断言 mdstat 干净，不然污染后面所有用例。
+
+### 32.5 顺带暴露（归因修正）：没有残留空壳的机器上，候选的 `--assemble` 会整体失败
+
+主机实测候选 `--assemble /dev/md/<name> <成员盘>` 一律 `mdadm: failed to set array info for …: No such device`，
+而上游正常。strace 定位到唯一差异是候选多发了 `ioctl(mdfd, STOP_ARRAY, NULL) = 0`，随后 `SET_ARRAY_INFO`
+就 ENODEV：4.3 的 `Assemble.c:1600-1601` 在 `create_mddev()` 拿到 mdfd 后无条件补一次 STOP_ARRAY
+（“just incase it was started but has no content”），而 `mdadm-4.5` 的 `Assemble.c` 已删掉这一句（全文只剩
+`1908` 那处错误回滚路径的 STOP_ARRAY）。
+
+本轮补做了一次主机/VM 对照（`.state/sysfs-host/shell-probe.sh`），**“kernel 7.0 一律如此”这个初判被 VM 否掉**：
+
+| 环境 | 上游 `--create` + `--stop` 之后 | 手工 `echo md127 > new_array` | 候选 `--assemble` |
+|---|---|---|---|
+| 主机 kernel 7.0.0-30 / mdadm 4.5 | `/sys/block` 里一个 md 壳都不剩 | 失败（mdadm 自己打 “Fail to create … fallback to creation via node”） | ENODEV |
+| VM kernel 7.0.0-44 / 基线 mdadm 4.3 | 空壳长期滞留（`scripts/mdadm-parity.sh:28-31` 记录 udev 约 1 秒重建） | 未测 | 正常，g179 十个用例都真进了 `start_array` |
+
+所以真正的变量不是内核大版本，而是**装配起点上有没有一个活着的 mddev 空壳**：壳在（VM 常态，也是 parity
+每轮 `ensure_md_shell` 刻意钉住的形状），STOP_ARRAY 打在一个已经 `clear` 的 mddev 上无害；壳不在、mdfd 是
+候选自己 `new_array`/mknod 造出来的，主机这台就把刚造出来的 mddev 连 fd 一起销毁。这也解释了为什么 694 例
+套件结构上撞不到这一支——它是“裸机 + stop 即销毁 mddev”这类机器上的真问题。
+
+本轮不动它：候选的目标是 4.3，VM 基线上这一句有据可查、逐轮跑绿（g144 的残壳归因正靠它）。要收这个口子
+需要单独回答“在没有残留空壳的机器上怎么装配”——要么按 mddev 是否本次新建来跳过那发 STOP_ARRAY，要么与
+g144 的残壳问题、`mddev` 生命周期一并重做。
+
+## 33. 0.90 阵列的加盘写侧：`add_to_super0` 只改三处，其余交给内核（VM g180–g181）
+
+第 27 节把 `PARITY-MANAGE-090` 挂成哨兵时留下的唯一缺口是写侧。本轮把 `Manage_add()` 的 0.90 支整条
+落码（`.state/vm-g180-090add.sh` 十六个场景 + `.state/vm-g181-freeze.sh` 六轮冻结核验两侧取证），
+`inodom-90` / `manage-add090` 在 parity-v66 从 KNOWN 变成逐字段断言并全绿，marker 摘除。
+
+### 33.1 门序：走哪条写侧由阵列自己声明的版本决定
+
+`super_by_fd()`（`util.c:1200-1262`）在 `vers != -1` 时拼的是 GET_ARRAY_INFO 的 `"%d.%d"`，再交给
+supertype 各自的 `match_metadata_desc`（`super0.c:1104-1129` 认 `0`/`0.90`/`0.91`/`0.9`/`0.swap`）。
+所以分流看的是**阵列声明的版本**，不是成员盘上试探到的超级块——候选 `array_uses_super0()`
+（`native.rs:15092`）只比 `info.major_version == 0`，`manage_add()`（`15987`）第一件事就是这一分流。
+
+| 顺序 | 上游 | 候选 | 取证 |
+|---|---|---|---|
+| 1 | `Manage.c:710-740`：`dev_open()`（`util.c:1076-1111`，带 `O_DIRECT`）+ `get_dev_size` | `super0_probe()`（`15207`） | g180 A |
+| 2 | `Manage.c:717-728`：`super0 && ldsize > 4TiB` 的两行播报，无 `-f` 直接退 | `super0_large_dev_gate()`（`15228`）+ `super0_large_dev_note()`（`15191`） | g180 F / F-force（5 TiB 稀疏盘，第二行随 `force` 切换） |
+| 3 | `Manage.c:742-766`：按槽位号升序取第一个“有设备号 + `MD_DISK_SYNC` + `load_super0` 成功”的成员当模板，上限 `max_devs = MD_SB_DISKS`（`super0.c:1073`） | `super0_sample()`（`15112`） | g180 A/B/C；取不到时 `'a'/'S'` 报 `Manage.c:768-777` 那一句（`manage_add0:15455`） |
+| 4 | `Manage.c:780-789` + `avail_size0`（`super0.c:1138-1146`，`data_offset == INVALID_SECTORS` 下就是 `MD_NEW_SIZE_SECTORS(devsize)`） | `super0_size_gate()`（`15253`） | g180 E（24 MiB 小盘 → `not large enough to join array`）；非持久阵列没有模板，直接比整盘（`Manage.c:856-865`） |
+| 5 | `Manage.c:800-802`：`dv->disposition != 'S'` 才试 `attempt_re_add` | `attempt_re_add0()`（`15545`） | g180 H |
+| 6 | `Manage.c:828-855`：`active_disks < raid_disks` 时先拼 `avail[]`（只数 `MD_DISK_SYNC`）交给 `enough()` | `super0_array_failed()`（`15163`） | 文案两行 `… has failed so using --add cannot work and might destroy` |
+| 7 | `Manage.c:874-882`：从 `raid_disks` 往上找第一个空槽（GET_DISK_INFO 失败、`major==minor==0`、`state & MD_DISK_REMOVED` 三种都算空） | `super0_slot()`（`15146`） | g180 A/B 的原始 ioctl：空槽上内核回报 `gdi n=3 rc=0 (3, 0, 0, -1, 8)` |
+| 8 | `super0.c:839-866` + `super0.c:921-949` → `ADD_NEW_DISK`（`Manage.c:1035`） | `prepare_spare0()`（`15283`）+ `execute_spare0()`（`15392`） | g180 A–P 全 SAME |
+
+`Manage_add()` 从头到尾没给 `disc.raid_disk` 赋过值（`Manage.c:883-889` 只写 major/minor/number/state），
+落盘的 `disks[number].raid_disk` 因而是 GET_DISK_INFO 填回来的 `-1`（`0xffffffff`）——候选把 `super0_slot()`
+带回的那对 `(number, raid_disk)` 原样用，不“顺手修正”。二十七槽全被占时上游会带着 `j == 27` 去写
+`&sb->disks[27]`，那正好是 `this_disk`（3968）的位置、即踩自己一口；候选在这里退 `None` 由调用方报错，
+是本轮唯一刻意不跟随的一处（越界踩内存不是语义）。
+
+### 33.2 写侧只改三处：`disks[number]`、`this_disk`、`sb_csum`
+
+`add_to_super0()` 的改动面小到只有三个字段，候选整个写侧就是这一句的直译（`superblock.rs:3403` 起）：
+
+```rust
+pub fn for_device(&self, disk: &Super0Disk) -> Self {
+    let mut raw = self.buffer();                       // 样本盘上读回的原始 4096 字节
+    let number = (disk.number as usize).min(SUPER0_DISKS - 1);
+    let base = SUPER0_DISKS_OFFSET + number * SUPER0_DISK_BYTES;   // 512 + i * 128
+    Self::put_disk(&mut raw, base, disk);
+    raw.copy_within(base..base + SUPER0_DISK_BYTES, SUPER0_DESCRIPTOR_OFFSET);  // this_disk @ 3968
+    Self::from_raw_recomputed(raw)                     // 就地重算 sb_csum @ 152
+}
+```
+
+- 盘表条目里只留 `(1 << MD_DISK_ACTIVE) | (1 << MD_DISK_SYNC)`（`super0.c:843-852`）：writemostly /
+  failfast **不进** 0.90 的盘表，它们只随 `disc.state` 交给内核（1.x 才是靠 devflags 存进超级块的），
+  g180 P 的 `--add-spare -W` 实测两侧新盘 state 都是那两位。
+- 计数与 events 一律不动：`nr_disks`/`active/working/failed/spare_disks`/`events_lo·hi`（36/136-148/156-160）
+  保持样本盘上的旧值，抬它们的是内核 `md_update_sb()`。g181 的 `O_DIRECT` 轮询把这一串钉死了：上游那一轮
+  的新盘刚落盘时还是模板的 `nr=1/work=1/spare=0/ev=4`；同一轮的 L0 在 `act` 仍为 `frozen` 时就已从
+  `t=0.543` 被抬到 `nr=2/ev=5`、`t=0.591` 抬到 `nr=3/ev=6`（冻住只停恢复，不停写超级块），恢复期间 events
+  一路涨到 23，`t=4.308` 变成 `fail=0/spare=1/ev=24`；候选那一轮收敛到同一形状。
+- `write_fields()` 刻意不做“整块重建”：它只写建模过的那些字，**不写 `recovery_cp`（172）**，于是
+  `cp_events`（164）、`gvalid_words`（168）、`recovery_cp` 与盘表里没建模的后半段原样存活；单测
+  `super0_for_device_preserves_the_unmodelled_words` 就是拿一个把这几字填成非零的样本喂进去、再断言
+  出来的块只有三处变了。
+- `write_to_file()` 即 `store_super0()`（`super0.c:869-919`）：`seek(super_offset * 512)` → 整块 4096
+  照读照写 → 位图区 → `sync_all`。落盘偏移与 `--zero-superblock` 擦的是同一处 4 KiB（`super0.c:899`）。
+
+位图链是同一条上的另一半：`with_validated_bitmap()` 复刻 `load_super0()` 的 `super0.c:1075-1101`——
+首页 magic 或 uuid 对不上就当这块盘没位图，清掉 `MD_SB_BITMAP_PRESENT` 并重算校验和（于是
+`store_super0` 尾随那一页的条件分支也不会走）；`with_copied_bitmap()` 复刻 `add_internal_bitmap0()` 的
+`super0.c:1199-1218`：首页放 `bitmap_super`、其后 60 KiB 全 `0xFF`，正是 `write_bitmap(st, fd, NoUpdate)`
+（`super0.c:1219-1266`，`1250-1251` 那个“只抹 256 字节再重填 0xFF”的循环）。g180 G 实测新盘
+`state=257` + 首页 bitmap_super + 其余 `0xFF`，两侧逐字一致；单测
+`super0_bitmap_page_gate_decides_the_copied_payload` 守住这两道门分岔的方向。
+
+### 33.3 re-add 支、不回滚与 `Kill` 覆盖
+
+- **失败不回滚**：`execute_spare0()` 在 `ADD_NEW_DISK` 失败时把已经写下去的超级块留在盘上——上游
+  `free_super` 排在 add 之前（`Manage.c:1034`），失败文案是 `Manage.c:1040-1041` 那句带槽位号的
+  `add new device failed for %s as %d: %s`；写超级块本身失败则是 `super0.c:946` 的
+  `failed to write superblock to %s`（用命令行里的原拼写），两处都只返 1、errno 丢掉。
+- **`Kill` 循环**：`write_init_super0` 里 `super0.c:929-932` 的 `while (Kill(di->devname, NULL, 0, -1, 1) == 0)`
+  先把盘上任何还认得出的旧超级块抹掉。候选 `kill_recognised_supers()`（`15369`）照搬这个 while；g180 I
+  （目标盘带“别的阵列”的 0.90 超级块）与 N（带 1.2 超级块）实测两侧都抹干净后写成同形。
+- **`--re-add` 家族**（`Manage.c:642-678`，只有带 `--update`/`-W`/`--failfast` 才落到 `store_super0`）踩到
+  三个上游细节，候选都按原样复刻：
+  1. `mdadm.c:354-355` 是在**读到设备名那一刻**才把局部的 `writemostly`/`failfast` 赋给 `dv`，所以这些
+     标志必须写在设备名之前——第一轮写在后面，`dv` 一直是 `FlagDefault`，盘上一个字节都没变（假 DIFF）。
+  2. `mdadm.c:780-785` 只允许 `--re-add` 配 `devicesize`/`bbl`/`no-bbl`/`force-no-bbl`，而这四个在
+     `super0.c:518-735` 的 switch 里一个都没实现 ⇒ 必落 `default: rv = -1` ⇒
+     `failed to update superblock during re-add`（g180 K/L 两侧同一句）。
+  3. `-W` 那一支（`super0.c:729-730`）把 `1 << MD_DISK_WRITEMOSTLY` 写进的是**阵列**的 `state` 而不是
+     盘表条目——上游笔误，候选照搬，单测 `super0_readd_writemostly_moves_the_array_state_word` 把它钉住。
+  4. g180 M（`--add -W`）证明这两支会串：re-add 写盘在先、失败后落回 spare 支，同一块盘被写两遍。
+- 本行还顺手解释了一件旧事：`super0.c:664` 的 `UOPT_RESYNC` 会把 `recovery_cp` 归零，这是
+  `--assemble --update=resync` 的路径，与加盘无关；加盘链上 `recovery_cp` 是**存活**的（33.2）。
+
+### 33.4 manage 的冻结核验：只在“确实是本次冻上的”才解冻
+
+`Manage_subdevs()` 在 `Manage.c:1387` 起 `int frozen = 0`，每个成员动作前 `if (!frozen)` 调
+`sysfs_freeze_array()`（`1623-1628` / `1691-1695`），出口只在 `frozen > 0` 时写回 `idle`
+（`1718-1720` / `1726-1728`）。`sysfs_freeze_array()`（`sysfs.c:896-917`）的返回是三态：
+
+| 情形 | 上游返回 | `frozen` | 出口写回 `idle` |
+|---|---:|---:|---|
+| 属性不存在（上游注释写 “no sync_action == frozen”，返的却是 1） | 1 | 1 | 是（往不存在的属性写，静默失败） |
+| 读不到 `sync_action` | 0 | -1 | 否 |
+| 已经是 `frozen` | 0 | -1 | **否**（别人冻的，mdadm 不替别人解冻） |
+| `check`/`repair` 正在跑 | -1 | -1 | 否 |
+| `idle`/`recover` 且写 `frozen` 成功 | 1 | 1 | 是 |
+
+候选 `sysfs_freeze_array()`（`16736`）逐支对齐，`manage_freeze_once()`（`16757`）保证**一条命令只试冻一次**
+（`--add X --add Y` 不会为第二块盘再冻一遍）。g181 是拿脚本先 `echo frozen > sync_action` 去打“已经是
+frozen”那一支的：六轮（两侧各三次）命令结束时 `sync_action` 全部还是 `frozen`，两侧都没替别人解冻，
+`--add` 的 `added /dev/loop21` / `added /dev/loop22` 与 rc=0 逐字相同。parity 侧由
+`manage-add090-idle` 的 `.state` 快照顺手钉住收尾（`inodom-90-idle` 同理）。
+
+### 33.5 三个测量坑（这轮真的错过一次）
+
+1. **缓冲读拿到的是旧页**。mdadm 写 0.90 超级块走的是 `O_DIRECT`，内核 `md_update_sb()` 又是自己分配的
+   page 直接 `submit_bio`，两边都不填页缓存；探针用缓冲读时，两侧看到的“新旧”全凭那一轮页缓存里残留的是
+   什么。首轮 `.state/g180/` 因此报了一个假 DIFF（loop22 上游那份停在 `nr=1/ev=3/disks[2]` 空，候选那份已
+   是 `nr=2/ev=4/disks[2]=(2,7,21,2,0)`）；把 `.state/g180-tools.py:91-96` 换成 `O_DIRECT`（与上游
+   `dev_open` 同一读法）重跑，A–P 立刻全 SAME、BAD=0。
+   `scripts/mdadm-parity.sh` 的 `save_super0()` 也照同一要求实现（页对齐缓冲用匿名 mmap，tmpfs 那类不支持
+   `O_DIRECT` 的后备才退回缓冲读）。
+2. **归一化不能抹 uuid**。探针的 `norm()` 只抹 `ctime`/`utime`/`sb_csum`/`events_lo`/`events_hi`；阵列 uuid
+   已由 `--create --uuid=` 钉住，再抹一次就是自我粉饰。
+3. **模板的“新旧”取决于抢拍子，不是两侧的行为差**。连加两块盘时，第二次采样读到的 `/dev/loop19` 有可能
+   已被内核抬过：首轮 REPS=2 抓到上游那份是 `nr=1/ev=4` + `disks[2]` 空、候选那份是
+   `nr=2/work=2/spare=1/ev=5` + `disks[2]=(2,7,21,2,0)`；复跑加 trace 后看清两侧挑的**是同一块盘**
+   （`[g181] pick "/dev/loop19"` 两次都命中槽位 0），差别只在第二次采样赶在内核重写之前还是之后。
+   所以 g180 D 只断言收敛态。两侧收敛后的盘表逐字相同：三行 `0 7 19 0 active sync` /
+   `1 7 22 1 active sync` / `2 7 21 2 spare`、`this` 各指自身（`--add /dev/loop21 --add /dev/loop22` 之后，
+   后加的那块反而被内核填进了空出来的 role 1）、Events 24、Active 2/Working 3/Failed 0/Spare 1，mdstat 同为
+   `md121 : active raid1 loop22[1] loop21[2](S) loop19[0]`；差别只剩 `ctime`/`utime`/`sb_csum`/`events_lo`。
+   parity 也只在 `wait_idle` 之后 `save_super0`，且加盘用例只加一块。
+
+### 33.6 门禁与产物
+
+- 本批新增 6 条单测：`native.rs` 的 `super0_free_role_skips_removed_and_out_of_range_roles` /
+  `super0_large_dev_note_switches_the_second_line_on_force` / `super0_array_uuid_words_fold_below_minor_90`，
+  `superblock.rs` 的 `super0_for_device_preserves_the_unmodelled_words` /
+  `super0_bitmap_page_gate_decides_the_copied_payload` / `super0_readd_writemostly_moves_the_array_state_word`；
+  core 309 → **315**。全量回归：`cargo fmt --all --check`、`cargo test --workspace --all-targets`
+  （315 core + 6 server）、`scripts/cli-compat.sh`、`scripts/cli-hints.sh` 全绿。
+- VM 取证：`.state/vm-g180-090add.sh` 的 A–P 共 16 个场景（含 `F-force`）两侧**全 SAME、BAD=0**；
+  `.state/vm-g181-freeze.sh` 六轮冻结核验两侧逐字同形。
+- 固化进 `scripts/mdadm-parity.sh`：新 `save_super0()`（`O_DIRECT` 解 4096 字节全布局，含盘表 27 槽、
+  `this_disk` 的 `self` 断言与 `sb_csum` 复算，落 JSON 前先做 40×0.2 s 的稳定性轮询取连续三次同指纹）；
+  `inodom-90` / `manage-add090` 摘掉 `PARITY-MANAGE-090` marker 并补 `-idle` 快照 + `save_super0`；
+  `normalize_super()` 把 0.90 的 `ctime`/`utime` 折成 `<VOLATILE>`；`stopbusy-*` 三支把
+  `array_state=active|clean` 折成 `<running>`（写回时刻不是语义）。parity-v65 首轮的 3 FAIL
+  （`inodom-90` / `manage-add090` / `stopbusy-manage`）到 **v66 归零**：705 例 = 704 PASS + 1 KNOWN
+  （只剩 `grow-shrink`）+ 0 FAIL，产物 `.state/parity-v66.txt` 与
+  `.state/parity-v66/mdadm-parity/report.md`。
+
+## 34. `--detail-platform` 在无 IMSM 固件主机上的退化面（VM g186 P1）
+
+需逐字对齐的是上游 `Detail.c` 那个平台能力入口。先记一个命名事实：**4.3 里已经没有
+`platform_scan()`**，它改名成 `Detail_Platform(struct superswitch *ss, int scan, int verbose,
+int export, char *controller_path)`（`Detail.c:823-867`，按 VM 上那份 Ubuntu 4.3-1ubuntu2.1 的行号；
+kernel.org tag 同一函数在 877-921），全仓唯一调用点是 `mdadm.c:1542-1545`。候选此前只在
+这个入口上抛一句中文缺口，本轮把派发链整段转写进
+`crates/core/src/native.rs::detail_platform()`（`native.rs:17468`），并把它跑成两侧逐字全等。
+
+### 34.1 派发链上四个反直觉的点
+
+1. **`--scan` 不是“要不要扫设备”，而是“要不要迭代元数据类型”**，且它只在没给 `-e` 时被强制
+   为真：`mdadm.c:1543` 传的是 `ss ? c.scan : 1`。所以裸 `--detail-platform` 一定走
+   `Detail.c:847-866` 的 superlist 循环，`Detail.c:839-842` 那句
+   `specify a metadata type or --scan` 从本入口不可达。
+2. **`--scan` 会把 `-e` 那一次的退码丢掉**：`Detail.c:847` 先 `err = 0` 再把每个类型的返回值
+   `err |=` 回来。于是 `-e imsm --scan -v` 在 imsm 返 2 的情况下**退 0**（其余五型没有
+   `detail_platform`，只打印不记分），而 `-e ddf --scan -v` 反而把 imsm 的 2 折回来退 2。
+3. **`-e` 那个类型自己也会被枚举跳过一次**：`Detail.c:850-851` 的 `if (meta == ss) continue`
+   让 `-e ddf --scan -v` 的第一行是 `ddf metadata is platform independent`、随后五行里没有
+   ddf 却有 imsm。
+4. **退码与 verbose 是两套门**：`-e ddf`（无 `-v`）退 1 且**零输出**——`err` 保持
+   `Detail.c:829` 的初值 1，两句 `pr_err` 都在 `verbose > 0` 里；裸 `--detail-platform` 退 2 也
+   零输出；`-q -v` 把 `c.verbose` 折回 0，同样一个字都不打。上游唯一不受 verbose 影响的是
+   `super-intel.c:2799-2803` 的 `imsm capabilities not found for controller: …`。
+
+被打印的是 `superswitch->name`（`Detail.c:837-838/854-855`），不是 `--metadata` 的原样拼写：
+`0/0.90/0.91/1.2/default` 归 `0.90`/`1.x`，而 `-e container`/`-e any`/`-e n` 在解析期就被
+`mdadm.c:401-403` 拒成 `unrecognised metadata identifier: container`（退 2）。候选用
+`supertype_name()`（`native.rs:17351`）与 `SUPERLIST`（`native.rs:17369`，顺序按 4.3 的
+`struct superswitch *superlist[]`：0.90/1.x/ddf/imsm/mbr/gpt）钉这两点。
+
+### 34.2 无固件那一条分支的判定条件
+
+`detail_platform_imsm()`（`super-intel.c:2753-2871`）在 `enumerate_only == 0` 时先
+`find_intel_devices()`；为空就打 `no active Intel(R) RAID controller found.`（要 `verbose > 0`，
+`super-intel.c:2788-2792`）并返 2。`--export` 改道 `export_detail_platform_imsm()`
+（`super-intel.c:2873-2910`），同一条件下打的是
+`IMSM_DETAIL_PLATFORM_ERROR=NO_INTEL_DEVICES`。控制器操作数是 `mdadm.c:337-341` 收的第一个
+裸设备名（第二个报 `controller may only be specified once. %s ignored`），传成
+`controller_path`：不匹配的那台整台被 `compare_paths()` 跳过（`super-intel.c:2796-2798`），
+全跳完才落 `no active Intel(R) RAID controller found under %s`（`super-intel.c:2809-2813`，退 1）。
+
+上游判断“这台机器算不算没有 IMSM 平台”用的是 `check_no_platform()`（`super-intel.c:643-675`）：
+只有环境变量 `IMSM_NO_PLATFORM` 或 cmdline 里出现 `mdadm.imsm.test=1` 才返 1，**没有 Intel
+控制器并不让它返 1**。候选侧的替身是 `intel_controllers()`（`native.rs:17263`）+
+`imsm_orom_present()`（`native.rs:17337`，在 `/sys/bus/pci/devices/*/optionrom` 里按 4 字节取
+“$VER”，替掉 `probe_roms.c` 的 `mmap(/dev/mem, 0xc0000..0xf0000)` ISA 阴影扫描，见 7.3）。
+真有能力时上游要跑 `print_imsm_capability()` + ahci 端口枚举，候选仍报缺口
+（`原生后端暂不支持 --detail-platform 的 IMSM 能力展示`），因此可判定的返值恒为退化那一支。
+
+### 34.3 取证与固化
+
+- 探针：`.state/vm-g186-platform.sh` 的 97 条 = 裸命令 × `-v/-vv/-q/-q -v/--scan/--export` 组合
+  （12）+ 14 种 `-e` 拼写 × 5 形态（70）+ 控制器操作数 6 例 + `-X/-D/--detail
+  --detail-platform/--brief/--force/--test/--scan --brief` 混混 7 例；驱动
+  `.state/vm-g186-drive.sh` 的 p1 段。
+- 产物：`.state/g186/p1-up.txt` 与 `.state/g186/p1-ca.txt` 各 629 行、97 个 `### ` 段，**两份
+  md5 相同**（`bf645052045240394ef70a9053c2cf38`）、`diff` 为空；`.state/g186/p1-analysis.txt`
+  记 `SUMMARY: same=97 diff=0 total=97`。
+- 契约：`scripts/cli-compat.sh` 新增 `--detail-platform` 段 11 例，并补 helper
+  `expect_gate_quiet_case()`——“整段静默 + 退出码”这类断言 grep 型 helper 表达不了。非 root
+  先撞 `mdadm.c:1366-1371` 的 super-user 门（`--detail-platform` 是 MISC 但 devmode 不是 `'E'`，
+  不豁免）；root 分支的 10 条命令已在 VM 内用候选二进制逐条复跑，退码
+  2/2/2/2/2/0/1/1/1/2 与 `.state/g186/p1-up.txt` 对应段完全一致。
+- 表格收口：7.1 的 `--detail-platform` 一行从“依赖 Intel RST/BIOS RAID，明确拒绝”改成“无固件
+  退化面已逐字复刻，仅 IMSM 能力展示仍报缺口”；第 4 节 g6 行的“部分落地”同步。
+
+## 35. 减少 `raid-devices` 的收缩 reshape：上游其实不拒绝，它先改级别（VM g186/g191/g194）
+
+这一节把 `PARITY-GROW-SHRINK` 从“范围外”改成“按上游语义复刻”。结论先说：**上游对
+`--grow --raid-devices=<更小>` 从来没有一道“不支持收缩”的门**，它有四支完全不同的行为——
+`analyse_change()` 把新形状算出来、`reshape_array()` 先落中间级别、容量门把真会缩数据的
+那次拦下、其余交给内核与 monitor 子进程。候选此前只走到“报一句中文缺口”，所以整个
+`grow-shrink` 用例族只能挂 KNOWN。本轮把这四支逐个转写进
+`crates/core/src/native.rs` 的 reshape 链，并按上游顺序重排了 impose 与容量门的先后。
+
+上游副本：`.state/v43/`（mdadm 4.3 的 27 份源码，`Grow.c` 5238 行；等价单文件副本
+`.state/mdadm-4.3-Grow.c` 与它逐字节相同）。下面的行号全部按这份副本实测核对过。
+
+### 35.1 `analyse_change()` 的四张表
+
+`analyse_change()`（`Grow.c:1227`）在 `reshape_array()` 进入任何实际变更之前被调
+（`Grow.c:3065/3073`），它把 `reshape` 这个全局量填成“中间形态”而不是最终形态：
+
+| 站点 | 上游行为 | 为什么关键 |
+|---|---|---|
+| `Grow.c:1258-1281` | chunk 门：只有 `0/4/5/6/10` 允许给 `--chunk`，否则 `chunk size not meaningful for this level` | 它排在级别 switch 之前（VM g136 U4 实测：raid1 `--raid-devices 3 --chunk 128` 只报这一句） |
+| `Grow.c:1285-1287` | 级别 `default:` → `No reshape is possibly from level %d to level %d.` | LINEAR 单独一支（`1288-1292`），候选原先自造的“不支持在线塑造”中文门必须删掉 |
+| `Grow.c:1470-1476` + `1494` | **raid0 减盘不是拒绝**：`switch (info->new_level)` 的 `case 0:` 把 `re->level` 定成 **4**、`before.layout = 0`、`delta_parity` 不动，`before.data_disks` 取当前 `raid_disks` | 这一支决定了 raid0 收缩的全部可见输出（见 35.4） |
+| `Grow.c:1577-1670` | `switch (info->new_level)` 的换算表：`case 0` 1578-1594、`case 4` 1596-1609、`case 5` 1611-1658（`after.layout` 查不到时打 `Please specify new layout`，`1652`）、`case 6` 1660-1667 | raid6→raid5 的 `after.layout` 由这张表换算，是否走“即时迁移”捷径全看它 |
+| `Grow.c:1672-1689` | `delta_disks` 与 `delta_parity` 的收支，`parity` 取 `1`（r4/r5）或 `2`（r6） | 后面两道 spare 门的 `need` 全靠它 |
+| `Grow.c:1693/1716` | `reshape.new_size`（扇区）= 组件容量 × `after.data_disks`；即时迁移那一支在 1693 用 `before.data_disks` 提前算，两侧同值 | 容量门里那个“建议 array-size”数字的唯一来源 |
+| `Grow.c:1696-1702/1704-1709` | `backup_blocks = 0` 的即时迁移捷径：数据盘数、layout、chunk 三者都不变时直接把 `re->level` 置成目标级别 | 对应 `reshape_array()` 里 `Grow.c:3233-3280` 的早退，不建备份文件也不 fork monitor |
+
+### 35.2 `reshape_array()` 的门序（候选复刻的骨架）
+
+```
+sysfs_freeze_array            Grow.c:3133
+  → spare 门 1                Grow.c:3138-3150   判据 !force && new_level>1 && array.level>1
+  → spare 门 2                Grow.c:3152-3161   判据 (new_level > 1 || new_level == 0)
+  → 级别先行 impose           Grow.c:3163-3170   `if (reshape.level != array.level)`，其中 3167 把 new_layout 置 UnSet
+  → Manage_subdevs            Grow.c:3229
+  → backup_blocks == 0 捷径   Grow.c:3233-3280   失败文案 “failed to set raid disks”（3261）
+  → 容量门                    Grow.c:3315-3323
+  → set_new_data_offset       Grow.c:3347        （2478-2691）
+  → started: 3409 → “Need to backup …K” 3423 → wait_reshape 3396/3617
+  → 子进程 impose_level       Grow.c:3399/3640
+  → out: 3645 / unfreeze 3649 / release: 3652
+```
+
+两道 spare 门里 `new_level == 0` 那一支只在门 2 出现，所以 raid0 收缩**过不了门 2** 的形状是
+“spare 不够”而不是“级别不支持”；而门 1 因为 `new_level > 1` 不成立直接放行。候选
+（`native.rs` 的 spare 段）按同一个判据分两支落码，文案分别是
+`Need %d spare%s to create working array, and only have %d.`（`Grow.c:3157-3160`）。
+
+容量门（`Grow.c:3315-3323`）逐字三行：
+
+```
+mdadm: this change will reduce the size of the array.
+       use --grow --array-size first to truncate array.
+       e.g. mdadm --grow /dev/md126 --array-size 98304
+```
+
+它前面还有一层级别先行的 `impose_level()`（`Grow.c:2927`），那句
+`mdadm: level of %s changed to %s`（`Grow.c:3001-3002`，门槛 `verbose >= 0`）会抢在容量三行
+之前出现——这就是为什么候选必须把 impose 段搬到容量门**前面**，否则 stderr 顺序对不上。
+`impose_level()` 的 EBUSY 文案在 `Grow.c:2996-2998`。
+
+### 35.3 单位链：那个“建议 array-size”到底怎么算出来
+
+这是上一轮唯一没能从数字反推回去的一环，本轮按源码定死：
+
+| 量 | 上游站点 | 单位 |
+|---|---|---|
+| 成员容量 | `get_component_size()`（`sysfs.c:433-458`）读 `/sys/block/mdX/md/component_size` 后 `* 2` | 扇区 |
+| `s->size` | `Grow.c:2165` `s->size = get_component_size(fd) / 2` | KiB |
+| `info.component_size` | `Grow.c:2217` `= s->size * 2` | 扇区 |
+| `reshape.new_size` | `Grow.c:1716` `= component_size × after.data_disks` | 扇区 |
+| 比较对象 `array_size` | `Grow.c:3316` `get_dev_size()`（`util.c:1370`，**字节**）`/ 512` | 扇区 |
+| 打印出来的数字 | `Grow.c:3321` 的 `new_size / 2` | KiB |
+
+候选一侧用 `read_sysfs("component_size") * 2`（`native.rs` 的 `current_component_size`）与
+`block_size_sectors()` 取同样的扇区口径，`/ 2` 只用于 printf。harness 建阵统一
+`--size=32M`，于是 raid0 4→3 那一例：component_size = 32768 KiB → 65536 扇区 × 3 = 196608
+扇区 → 打印 98304，与 `.state/g191/up/p2-up-r0-4-3.txt` 逐字相同。
+
+### 35.4 两个中间形态：raid6→raid5 与 raid0 的“先抬成 raid4”
+
+- **raid6 → raid5**：`Grow.c:1611-1658` 的换算表把 `after.layout` 定成 18（left-asymmetric
+  系），而默认建出来的 raid6 在 sysfs 里是 legacy 值 2 → 三门不等 → 走重塑而不是即时
+  迁移。于是 `reshape.level` 仍是 6、`reshape.level != array.level` 不成立，`impose_level(5)`
+  只能由 monitor 子进程在 `Grow.c:3640` 施加；又因 `manage_fork_fds()`（`util.c:2205-2216`）
+  把子进程的 fd 0/1/2 换成 `/dev/null`，那句 level changed 在两侧都**不可见**——
+  `r6-4-53nb` 两侧 stderr 均为 0 行正是这个原因，不是漏打。但这一行全等只到输出为止：
+  当时候选并没有走 `case 0`，它是不带 `--backup-file` 时自建备份并把 `post_stderr` 关掉，于是
+  同一句也不可见；盘上几何的分岔直到 parity-v67 才暴露（见 35.8）。
+- **raid0 减盘**：`Grow.c:1470-1476` 把中间形态定成 raid4 → `reshape.level(4) != array.level(0)`
+  成立 → `Grow.c:3163-3164` 先 `impose_level(4)`，内核 `raid5` 的 `level_store` 自己把
+  `raid_disks` 抬到 `N+1`、`layout` 置 `ALGORITHM_PARITY_N`、按整盘重算容量，然后容量门
+  `Grow.c:3315-3323` 才把它拦下。所以上游的可见结果是**四行 stderr + 退 1 + 阵列留在
+  raid4**：VM g191 up 侧 `r0-4-3` 真值 `level of /dev/md126 changed to raid4` 打头，随后
+  `this change will reduce the size…` 三行（建议值 98304），`backup-exists: no`，post 状态
+  raid4 / `raid_disks 5` / `layout 5` / `Used Dev Size 63488` / `Array Size 253952` /
+  `State clean, degraded` / Events 1，头尾 4 MiB 校验和未变。这不是“候选自己发明的一次
+  写坏”，而是上游语义——收缩失败后阵列确实被抬成了 raid4。
+
+### 35.5 候选落码面
+
+| 站点（按函数名定位） | 复刻内容 |
+|---|---|
+| `grow_analyse_problem()` | 级别支的可达集合 `0/1/4/5/6/10`，其余按 `Grow.c:1286` 报 “No reshape is possibly …” |
+| 非标准布局门 | `Grow.c:2227-2237`：没给 `--layout` 又要重塑、raid6 的 `-6` 布局（≥ 16）时报三行 “has a non-standard layout …” |
+| `layout` 查表 | `Grow.c:2277-2290` + `.state/v43/maps.c` 的 `r5layout`/`r6layout`：补齐 `la/ra/ls/rs/default`、16..20、`ddf-*` 别名 |
+| `raid0_takeover_shape` / `reshape_level` / `reshape_disks` | 35.4 的中间形态：raid0 收缩定成 level 4、`raid_disks = 数据盘 + 1`；raid6 takeover 定成 level 6、`+2` |
+| impose 段（`Grow.c:3163-3164`） | 写在两道 spare 门之后、容量门之前；失败按 `Grow.c:3164-3166 → release: 3652` 补 `unfreeze`；`verbose >= 0` 才打 level changed |
+| 容量门（`Grow.c:3315-3323`） | 35.3 的扇区口径；命中即 `unfreeze` + 退 1，备份文件不落盘 |
+| `reshape_super()` | `Grow.c:865-872`：非 external 元数据直接 `return 0`，所以盘上 Events 差异属内核记账，比较器把该字段降级为 advisory |
+
+### 35.6 两侧对拼：g194 的 33 例语料（g191 那批的两处假全等已作废）
+
+上一版这里写的是 g191 的 `27 IDENTICAL / 2 DIFF`。那两个数字现在都不能用，坑都在 harness：
+
+1. **`r6-4-090b` / `r6-4-100n` 的 IDENTICAL 是假全等**：驱动表用占位符 `-` 表示“这个选项不给”，
+   旧脚本原样传成了 `--layout=-` → 建阵自己就退 2（`mdadm: layout - not understood for raid6.`，
+   解析站点 `mdadm.c:544/552/560`），两侧各留 916 字节的废产物（`.state/g191/{up,ca}/p2-*-r6-4-090b.txt`，
+   全文只 diff 两处盘上数据 md5）。阵列压根没建起来，grow 那一步没被执行，比较器把 `<MD5>`
+   折掉之后自然全等。g194 加了 `opt()` 过滤（`.state/vm-g194-shrink.sh:30`）并把
+   `component_size`/`array_size` 记进 tag，0.90 那两支才第一次跑到 grow。
+2. **`r6-4-090n` 除了同一个建阵废产物，还叠加了取回损伤**：`.state/g191/ca/` 那一份只剩 14 行，
+   `post-*`/`super` 的 tag 全丢，而运行当时 VM 自带的比对是 `.state/g191/g191.log:70` 的
+   `=== P2 r6-4-090n diff lines: 8`（`:56` 记 `[ca] r6-4-090n -> 30`，与 up 侧行数相当）。
+
+因此收缩 reshape 的结论一律以 g194 为准。语料：`.state/g194/{up,ca}/` 各 33 份，`all/` 是 66 份
+实体文件（不再是符号链接），本地↔VM 双向 md5 全对齐（`.state/g194/up.md5.diff` 与
+`ca.md5.diff` 均 0 行）。比较器仍是 `.state/g186-diff.py`（tag 字段级对齐、`@bin` 跳过、
+Events 降为 advisory，见 35.5 末行），报告固化在 **`.state/g194/diff.txt`**：
+
+```
+-- r6-4-090b: DIFF (9 hard, 8 advisory)
+-- r6-4-090n: DIFF (4 hard, 0 advisory)
+--- cases=33 divergent=2 advisory=161
+```
+
+逐例定性：
+
+- **31 例 IDENTICAL**（`grep -c '^== ' .state/g194/diff.txt` = 31，全表见该文件的 `== ` 行）：
+  raid6→raid5 的带备份/无备份两支（`r6-4-53`/`r6-4-53nb`/`r6-5-54`/`r6-5-54nb`/`r6-5-53`）、
+  显式 `--layout` 的八支（`r6-4-6`/`-la`/`-pl`/`-pl18`/`-pf`/`-pf6`/`-pf20`/`-ddf`）、
+  raid5 收缩的 reduce 门（`r5-5-4`/`r5-5-4nb`/`r5-4-3`）、raid1（`r1-4-3`）、raid4（`r4-5-4`）、
+  增盘与不改盘（`r6-4-4`/`r6-4-44`/`r6-5-55`/`r6-5-55f`/`r6-4-auto`/`r6-5-auto`/`r6-5-4n`/`r6-5-4s`）、
+  1.0 元数据（`r6-4-100n`）。
+- **raid0 组四支已闭合**（`r0-4-3`/`r0-4-3nb`/`r0-4-5`/`r0-5-3`）：这是 g191 里唯一的真缺口——
+  候选原先回一句中文“不支持在线塑造 raid0 → raid0”，上游却是 `level of … changed to raid4`
+  + reduce 三行 + 阵列留在 raid4/5 盘。按 35.5 的 `raid0_takeover_shape` 落码后逐字全等。
+- **剩下两支都是 0.90 元数据**，与收缩本身无关，见 35.7。
+
+上一轮挂在 35.5 里的三个候选修正点（无备份支是否补 level changed、Events 记账、显式
+layout 的换算）全部在这批语料里逐字闭合，不再是待验证项。
+
+取证语料本身的完整性也成了必需项：`.state/g191/ca/` 一度混进 29 份 `p2-up-*.txt`，改成
+`ssh 'cd /tmp/g186 && tar cf - p2-ca-*.txt' | tar xf -` 全量重取 + 双向 md5 校验，才排掉
+`r6-4-pl18`（本地 1504 字节 vs VM 3830 字节，截断）这一类假 DIFF。
+
+### 35.7 残余缺口：0.90 元数据的 reshape 族仍被候选自己的那道门拦着
+
+g194 剩下的两支 DIFF 同源，都不是“收缩不支持”，而是候选对 `major_version == 0` 的阵列一律
+不接 grow：
+
+| 用例 | 上游真值（`.state/g194/up/`） | 候选（`.state/g194/ca/`） |
+|---|---|---|
+| `r6-4-090b`（0.90，raid6 4 盘 → raid5 3 盘，带 `--backup-file`） | rc=0，`mdadm: level of /dev/md126 changed to raid5`，post `raid_disks 3`、mdstat `active raid5 …loop22[3](S)…`、盘上 `Raid Devices : 3`，备份文件收尾被 unlink（`backup-after: no`） | rc=1，`raidman-mdadm: 参数错误: 无持久超级块的阵列暂不支持 grow`，阵列仍是 raid6/4 盘 |
+| `r6-4-090n`（同形状，不给 `--backup-file`） | rc=1，两行 `mdadm: /dev/md126: Cannot grow - need backup-file` + `mdadm:  Please provide one with "--backup=..."`（注意第二行项内多一个空格，那是 `Grow.c:3451` 的格式串自带的），阵列形状不变 | 同一句中文门 |
+
+两边的分岔只有一个上游变量：**0.90 移不动 `data_offset`**。真值把 `set_new_data_offset()`
+的返回码分岔直接拍了出来（同一形状、同一 harness，只换元数据版本）：
+
+| 站点 | 判据 | 后果 |
+|---|---|---|
+| `Grow.c:2524-2530` | `info2.space_before == 0 && info2.space_after == 0` → “Metadata doesn't support data_offset changes”（`can_fallback` 时连这句都不打）→ `goto fallback` | 1.x 能前移成员 `data_offset`，0.90 不能 |
+| `Grow.c:2691-2692` | `fallback:` 注释就是一句 `/* Just use a backup file */ return 1;` | 0.90 回到“先备份再重塑”的老路 |
+| `Grow.c:3345-3349` | `if (!backup_file) switch (set_new_data_offset(...))`：`case 0` 走无备份快路，`case 1` `break` 到 `started:`（3409） | 这就是 1.2 的 `r6-4-53nb` 不给 `--backup-file` 也能退 0、而 `r6-4-090n` 不行的唯一原因 |
+| `Grow.c:3444-3459` | `(manage_reshape == NULL \|\| recover_backup == NULL)` 时：无备份且 `after.data_disks <= before.data_disks` → 上表那两行；无备份但是增盘 → `Cannot grow - need a spare or backup-file to backup critical section`（`3453-3456`）；给了备份文件 → `reshape_open_backup_file()` + `d++`（`3458-3464`） | 全 native 元数据都要过这道门：只有 IMSM 注册了这两个钩子（`super-intel-43.c:12992-12993`，DDF/GPT/MBR/super1 都没有） |
+| `Grow.c:3579-3582` + `3587-3601` | 非 external 走 `child_monitor()`，成功后按 `make_backup()` 的 `/run/mdadm` 软链找回并 `unlink` 备份文件 | `r6-4-090b` 的 `backup-after: no` 就是这一支 |
+
+候选站点是 `grow()` 里那道 `info.major_version == 0` 的门（`crates/core/src/native.rs`，行号随
+改动漂移，按函数名定位）。它拦掉的是 `--size`/`--raid-devices`/`--layout`/`--chunk`/`--level`
+整个 reshape 族；`--grow --array-size`（`grow_array_size()`，上游 `mdadm.c:1584` 先无条件施加）
+与 `--grow --bitmap`（`grow_bitmap_internal0()`，见 21.1 末与 §33）都排在它前面，已在 0.90 上
+落码并进了 parity。
+
+不随本轮一起做的理由，与 §5 那一行原本写的是同一件事：0.90 的超级块不在 1.x 那个头 4KiB，
+而在盘尾 64KiB 保留区（parity 的 `save_super0()` 按 `MD_NEW_SIZE_SECTORS` 定位，见 §33），
+要把 `reshape_prepare_fdlist` + `reshape_open_backup_file` + 完成时的软链清理在 super0 上做对，
+必须同时有“`--backup-file` 打到半截 → `--continue` / `--update=revert-reshape` 恢复”的断电
+用例；否则复刻出来的只是可见输出而不是语义。parity 目前没有任何 0.90 grow 用例，这条缺口
+也不会被伪造成 PASS。
+
+解除条件：先跑一轮 0.90 专用探针（至少 `--size` 增大、`--raid-devices` 增盘带 spare、6→5 减盘
+带/不带 `--backup-file`、`--layout`、`--chunk` 五族两侧真值），按 `Grow.c:2524-2530` 与
+`3444-3459` 两条分岔落码：第一支只需把候选那句中文门换成 `Cannot grow - need backup-file`
+两行（已有 g194 真值），第二支要真数据搬移，属于关键区备份/回滚语义与断电用例都齐了才
+能接的一项。
+
+### 35.8 parity-v67 把 g194 的“假全等”抓了出来：`grow-shrink-nobk` 的盘上几何仍不一致
+
+35.6 那句“g194 的 `r6-4-53nb` 两侧 IDENTICAL”是真的，但它只覆盖了探针比过的 tag。g194 的
+`super` tag 只 dump `Magic`/`Raid Devices`/`Array Size`/`Update Time`/`Events`/`Device Role`，
+`post-offsets:`（想拿 `--examine` 的 DEV SIZE/Data Offset 那一类行）两侧皆空 —— 也就是说
+**收缩后的成员几何从来没进过 g194 的比较集**。parity 的 `save_super` 是逐字段读盘（O_DIRECT
+取 super_offset 处 4KiB），于是把这一支抓了出来。parity-v67 全量 747 例 = 746 PASS + 1 FAIL
++ 0 KNOWN，唯一的 FAIL 就是它（`.state/parity-v67.txt:397`：
+`FAIL grow-shrink-nobk (mdadm=0, raidman=0) asynchronous immediate state; idle state used; super differs`）：
+
+| 字段（`grow-shrink-nobk` 停阵后，四台成员同值） | 上游 `.state/parity-v67/mdadm-parity/ref/` | 候选 `…/candidate/` |
+|---|---|---|
+| `data_offset` | 198656 | 4096（= 建阵时值，见 `grow-shrink-nobk-base-create.super`） |
+| `data_size` | 325632 | 520192 |
+| `new_offset` | 194560 | 0 |
+| `reshape_position` | 262144 | 0 |
+
+退码、stdout/stderr（两侧都是空）、`-idle` 快照（level=raid5 / raid_disks=3 / layout=2 /
+component_size=65536 / `reshape_direction=forwards` / 三个 in_sync + 一个 spare）逐字相同，
+所以比较器只在盘上那四项报差异。即时快照的差异是被容忍的（上游那一刻还在 `sync_action=reshape`，
+`reshape_direction=backwards`，候选已经跑完）。
+
+上游那四个数能由 `Grow.c`+`super1.c` 的公式逐位反推闭合。起点是 harness 的
+`create_array … raid6 4`（`--metadata 1.2 --size 64M`，loop 256MiB = 524288 扇区），
+所以 `super_offset=8`（`super1.c:2044-2048` 的注释与 `2095` 的
+`sb_offset = minor_version == 2 ? 8 : 0`：1.2 就是“离盘首 4KiB”）、`data_offset=4096`、
+`sb->size=131072`、`bblog_offset=16`/`bblog_size=8`：
+
+| 站点 | 代入本例 | 结果 |
+|---|---|---|
+| `super1.c:1019-1022` | `level > 0` 时局部 `data_size` 取 `sb->size` 而不是 `sb->data_size` | 131072 |
+| `super1.c:1043-1072` | `data_offset(4096) >= super_offset(8)` 走 else 支：`earliest = 8 + (32+4)*2 = 80`（bblog 的 `8+16+8=32` 不超过它） | `space_before = 4096-80 = 4016` |
+| `super1.c:1070-1071` | `space_after = misc->device_size - data_size - data_offset`（`misc->device_size` 由 `load_super1` 在 `super1.c:2341-2343` 写入，就是盘扇区数） | `524288-131072-4096 = 389120` |
+| `Grow.c:3346-3350` | `delta_disks = reshape.after.data_disks - reshape.before.data_disks = 2-2 = 0`（raid6/4 与 raid5/3 的数据盘数相同） | 进 `set_new_data_offset()` 的 `else` 支 |
+| `Grow.c:2600-2611` | `dir` 由 `before > after` 定：`4016 > 389120` 为假 → `dir = 1` → 写 `reshape_direction=backwards` | 与上游即时快照逐字一致（候选那一刻根本没写这一行） |
+| `Grow.c:1711-1714` + `1207-1225` | `compute_backup_blocks(524288, 524288, 2, 2)`：新旧条带都是 1024 区块 × 2 数据盘 → LCM = 2048 扇区；`min_offset_change = 2048 / before.data_disks(2)` | `min = 1024` |
+| `Grow.c:2612-2633` | `after(389120) >= min(1024)` → 不 `fallback`；`new_data_offset = choose_offset(4096, 4096+389120, 4096+1024, 4096+389120)` | 见下 |
+| `Grow.c:2456-2475` | `choice = (lo+hi)/2 = (4096+393216)/2 = 198656`；`198656 = 0x30800` 的置位是 bit 11/16/17，而循环只扫 `bit < 2*1024`（bit 0..10），一个都不命中 | `new_data_offset = 198656` —— 正是上游盘上的 `data_offset` |
+| `Grow.c:2658` | 逐盘 `sysfs_set_num(sd, "new_offset", 198656)` | 内核收尾时把差值 `198656-4096 = 194560` 记进 `new_offset`、`data_size` 缩到 `520192-194560 = 325632` |
+
+最后一行要说清楚归属：**这三项盘上写入不是 mdadm 干的**。`super1.c` 里 `sb->data_offset` 只有
+两处赋值——`init_super1`（`1683`/`2083`/`2100`）和 revert-reshape 的 delta 回滚（`1572`），
+本例 `feature_map=0`（`MD_FEATURE_RESHAPE_ACTIVE`/`NEW_OFFSET` 都没置）说明重塑已正常收尾、
+没走 revert；`sync_metadata()` 对非 external 元数据又是空转（`Grow.c:884-893`）。因此落盘的是
+内核 reshape 收尾时的 `md_update_sb()`（候选早已在 `--grow --size` 那一支引过它的入口
+`md.c:7730`，见 §20 的 g136 T6 取证）。含义很关键：要复刻的不是某句 pr_err，而是**发出同一串
+sysfs 写入** —— `reshape_direction` 与逐盘 `new_offset` 只要与上游同值、同时机，同一个内核就会
+落下同一份几何。这也是 §5 把这一支的技术原因写成“尚未复刻”而不是“架构上做不了”的依据。
+
+候选站点：`grow()` 的 `backup_path` 在无 `--backup-file` 时直接取
+`default_reshape_backup_path(&name)` 并交给 `build_reshape_monitor()`+`start_reshape()`（那里的
+注释已自陈“候选没有 new_offset 快路”），而 `start_reshape()` 只在 `after_data < before_data`
+时写 `reshape_direction=backwards`，从不写 `new_offset`。raid6/4 → raid5/3 的数据盘数不变
+（2→2），所以候选连 `reshape_direction` 都没写，全程走的是 `--backup-file` 那条老路 —— 这也
+解释了为什么带 `--backup-file` 的 `grow-shrink` 两侧盘上完全一致（都是 `4096/520192/0/0`）。
+
+### 35.9 `set_new_data_offset()` 快路已落码（parity-v68 已核对：`grow-shrink-nobk` 转 PASS）
+
+35.8 的解除条件已经达成一半：快路的代码按上游写进候选后，parity-v68 里
+`grow-shrink-nobk`（raid6/4 → raid5/3，`delta_disks == 0` 支）从 v67 的唯一 FAIL 转为 PASS
+（`.state/parity-v68.txt:402`），35.8 表格里那四项盘上几何（`data_offset`/`data_size`/
+`new_offset`/`reshape_position`）两侧逐字段一致。同轮新增的 `grow-shrink-nobk-r5` 仍 FAIL，
+差异只剩 stderr 里的一个设备名 —— 定位与修复见 35.10。本节只记录能从仓库自身复核的部分
+（站点、公式、单测），不预判 VM 结果。
+
+| 候选站点（`crates/core/src/native.rs`，按函数名定位） | 上游对应 | 复刻内容 |
+|---|---|---|
+| `reshape_choose_offset()` | `Grow.c:2437-2476` | 中点起、`while (bit < 2*1024)` 的 2 幂对齐爬坡；`bigger > max && smaller < min` 先 break，凑不齐时交出的值可以低于 `min`（上游同样如此，进函数前的 `before/after < min` 才是真门） |
+| `super1_member_space()` | `super1.c:1019-1081` | `data_size = level <= 0 ? sb->data_size : sb->size`；`data_offset < super_offset` 走 1.0 支（`end` 取 super/bblog/bitmap+ppl 起点的最小值），否则走 1.1/1.2 支（`earliest = super_offset + 72`，位图用**相对** `bitmap_offset` + `calc_bitmap_size(bsb,4096)/512`，ppl 与位图共用那个 `__le32` 且互斥，bblog 用 `super_offset + bblog_offset + bblog_size`）；两项皆 0 时把 `space_after` 置 1 |
+| `reshape_set_new_data_offset()` + `NewOffsetOutcome` | `Grow.c:2478-2694` | 两轮循环：第一轮逐盘 `load_super`+`getinfo_super` 取全场最小 `before/after`（`(0,0)` → `Fallback`，开不了盘/读不到超级块 → `Failed`），第二轮按 `delta_disks` 的三支算新偏移、写 `reshape_direction`（只有 `delta==0` 支写）、逐盘写 sysfs `new_offset`，`E2BIG` 先写 `size=0` 重试（备盘 EINVAL 时改 `(component_size+after)/2`），头一台 `ENOENT/E2BIG` 回落备份、其余报 `Cannot set new_offset for <dev>` |
+| `grow()` 的快路尝试（容量门之后、备份准备之前） | `Grow.c:3346-3357` | `min = LCM(旧条带, 新条带) / before.data_disks`（`Grow.c:1711-1714` + `1207-1225`，用 `reshape_lcm_backup_blocks()` 而不是 monitor 那个放大值）；命中就把 `backup_path`/`checkpoint_path` 全部清空并记下待回滚的 `(dev-* 目录, 原 offset)` |
+| `grow()` 的 mutation 段（impose 之后） | `Grow.c:3362-3381` | 只有 `sync_action=reshape` 一次写入：没有 `suspend_lo/hi`、没有 `sync_min`、没有 monitor、没有备份文件（`sync_metadata()` 对非 external 元数据是空转，`Grow.c:884-893`）。`EINVAL` 时逐盘把 `new_offset` 写回原值 + `reshape_direction=forwards`，然后按 `started:` 的口径打 `Need to backup …K`（`Grow.c:3416-3423`）与 `Cannot grow - need backup-file` 两行（`3446-3451`）；其余 errno 只打 `Failed to initiate reshape!` |
+| `ReshapeFinisher` + `spawn_reshape_finisher()` + `run_reshape_finisher()` + `wait_reshape()` | `Grow.c:3382-3400` + `851-863` | 只有中间形态级别与目标级别不同才起子进程；子进程 fd 0/1/2 全部 `/dev/null`（`manage_fork_fds(0)` → `util.c:2210-2216`），等 `sync_action` 不再是 `reshape` 后 `impose_level()`，父子都直接 return 0、不经过 `release:` 的 `unfreeze`（`Grow.c:807-849`：那一刻 `sync_action` 早已不是 `frozen`，那一写本就是空操作） |
+
+候选比上游多出的资格门（上游的进入条件只有 `if (!backup_file)` 一句）：
+
+1. `matches!(info.level, 4|5|6) && matches!(target_level, 4|5|6)` —— raid0/raid1 的改盘数在
+   `Grow.c:1470-1476` 会先把中间形态定成 raid4/1，候选只在 g194 里对拼过被容量门拦下的那一支，
+   快路命中后的 raid0 takeover 形状没有真值；
+2. `addition_plans.is_empty()` —— `--add` 时上游 `set_new_data_offset()` 与 `Manage_add`
+   （`Grow.c:3218`）的先后候选没对拼过，而 `sra->devs` 的组成会随加盘变化；
+3. `!data_offset_set` 且 `(level_change || shape_change) && !no_restripe_shape` —— `--data-offset`
+   在候选只做了语法（`Grow.c:2535-2553` 的 dir 判定与那三句专属报错没复刻）；即时 takeover 与
+   raid1 形状变更在 `Grow.c:3229-3280` 的 `backup_blocks == 0` 捷径就返回，根本到不了 3346。
+
+上游返回 1（挪不动）与不满足上面三条时，候选退回既有的“自建备份文件 + monitor”，那一条是
+README 已记在案的有意偏差，本轮没改。
+
+与上游的唯一语句顺序差异：`update_cache_size()` 在上游有两个调用点（快路的 `Grow.c:3355`、
+`started:` 的 `Grow.c:3468`），候选只在两者共同的上一段里调一次 `ensure_reshape_stripe_cache()`
+（`native.rs`，按函数名定位），所以在快路命中时它发生在逐盘 `new_offset` 写入**之前**，而上游
+在之后。两者给的参数相同（`Grow.c:3355` 传的 `reshape.backup_blocks` 就是 `compute_backup_blocks()`
+的 LCM 值，见 35.8 倒数第四行），盘上与 sysfs 终态不受次序影响；快路命中后的 `data_offset` 几何
+由 parity-v68 逐字段比对（见下面新增的两例）。
+
+已能本地复核的部分：6 例新单测把上面三处公式钉在 v67 的盘上真值上
+（`reshape_choose_offset(4096, 393216, 5120, 393216) == 198656`、
+`super1_member_space(v67 夹具, 524288) == (4016, 389120)`，其余四例覆盖位图/bblog 抬高
+`earliest`、`(0,0)→space_after=1` 怪癖、1.0 支的 `end`），
+`cargo test --workspace --all-targets` 为 332 + 6 全过。
+
+新增 parity 用例 `grow-shrink-nobk-r5`（`scripts/mdadm-parity.sh`）覆盖 `delta_disks < 0` 那一支：
+raid5/5 先 `--grow --array-size 196608` 过 `Grow.c:3315-3323` 的容量门（g194 的 `r5-5-4nb` 证明
+不先截容量两侧都只会撞上那道门），再 `--grow --raid-devices 4` 不给 `--backup-file`；此时
+`before.data_disks=4`/`after=3` → `delta_disks=-1` → `min = LCM(4096,3072)/4 = 3072` 扇区 →
+新 `data_offset = 4096 + 3072 = 7168`，且这一支**不写** `reshape_direction`。这个推导值已被
+上游自己的 strace 钉住（35.10 的 g195：两侧都往 `new_offset` 写 `7168`、都拿到 `EINVAL`）。
+
+还没被任何一侧真值钉住的只有 `EINVAL` 回退支：VM 上内核始终接受那一串 `new_offset` 写入，
+走不到 `Grow.c:3369-3381`，因此那两句文案只有行号依据（代码注释里已写明并指向本节）。
+
+### 35.10 parity-v68 唯一 FAIL 的定位与修复：`sra->devs` 的 readdir 序与 `map_dev` 的全名（VM g195/g196）
+
+parity-v68 全量 752 例 = 751 PASS + 1 FAIL + 0 KNOWN（`.state/parity-v68.txt:400`：
+`FAIL grow-shrink-nobk-r5 (mdadm=1, raidman=1) output format differs`）。那一条的退码两侧同为 1、
+sysfs 终态与停阵后的盘上字段逐字相同，只 stderr 差一个设备名（上游 `/dev/loop22`、候选
+`loop19`）。光看产物分不出来，所以 g195 用 `strace -e trace=openat,write` 把两侧的 sysfs 写入
+序列录下来（探针 `.state/vm-g195-newoffset.sh` → 语料 `.state/g195/{up,ca}/strace.raw`）：
+
+| 观察点 | 上游 | 候选（修复前） |
+|---|---|---|
+| 写进 `new_offset` 的值 | `write(4, "7168", 4) = -1 EINVAL` | 同值同 errno（`write(5, "7168", 4) = -1 EINVAL`）|
+| 第一台被写的成员 | `dev-loop22/new_offset` | `dev-loop19/new_offset` |
+| pr_err 的名字形态 | `/dev/loop22` | `loop19` |
+
+值相同 → 35.9 那条 `min = LCM(4096,3072)/4 = 3072`、`4096+3072 = 7168` 的推导被上游逐字证实；
+内核为什么拒这个值不在复刻范围（两侧都是 `EINVAL`，mdadm 只把 errno 转成文案）。剩下的两点
+都是候选自造：
+
+1. **遍历序**。上游两轮 `for (sd = sra->devs; ...)` 走的是 `sysfs_read(Grow.c:3337-3339)` 在
+   `sysfs.c:284-350` 里按 `readdir()` 尾插出来的链表（`*devp = dev; devp = &dev->next;`，无排序），
+   g195 上游侧访问五台成员的次序就是 loop22/20/19/23/21。候选 `kernel_members()` 末尾按
+   `(raid_disk, number)` 排过序，头一台是 slot 0 的 loop19 → 不仅报错的盘名不同，连
+   `sd == sra->devs`（`Grow.c:2677`）那个“头一台才允许回落备份文件”的判定也跟着错。
+2. **名字形态**。`Grow.c:2503`/`2560` 的 `dn = map_dev(sd->disk.major, sd->disk.minor, 0)` 就是
+   `map_dev_preferred(major, minor, 0, NULL)`（`mdadm.h:867-870`），从 `dev_scan()` 的 /dev 遍历
+   结果里挑最短名，带 `/dev/` 前缀；候选原来打的是 `member.path` 的 basename。
+
+修复站点（都在 `crates/core/src/native.rs`，按函数名定位）：
+`sysfs_dev_readdir_order()` + `order_members_by_devs()` 在 `reshape_set_new_data_offset()` 开头把
+成员重排成 readdir 序（readdir 表里没有的成员保持原有相对序落尾，候选仍要看得见它们才能报
+`cannot open component`）；`member_map_dev()` 取代原 `member_device_name()`，`/dev` 遍历结果一个
+进程只取一次（对应 `dev_scan()` 的静态 `devlist` 缓存），`dev_open` 与三条 pr_err 共用同一个 dn，
+dn 取不到时按上游分别兜 `-unknown-`（`Grow.c:2507`）与 `(null)`。新增三例单测：
+`sysfs_dev_readdir_order_keeps_directory_order`、`order_members_by_devs_reorders_to_sysfs_list_head`、
+`member_map_dev_prefers_shortest_dev_name`。
+
+g196 复验（探针 `.state/vm-g196-newoffset.sh` → 语料 `.state/g196/`，两侧在同一台 VM 上同形状重跑）：
+
+| 项 | up | ca |
+|---|---|---|
+| `ls -U /sys/block/md126/md` 的 dev-* 序 | loop22/20/19/23/21 | 同 |
+| 首个 `new_offset` 写入目标 | `dev-loop22/new_offset` | `dev-loop22/new_offset` |
+| `grow.err` | `mdadm: Cannot set new_offset for /dev/loop22` | 逐字相同 |
+| `grow.out`/`post-devs.txt`/`post-array.txt`/`mdstat.txt` | 一致 | 一致 |
+
+readdir 序在两侧一致、也与 g195 一致 —— 它只取决于 dev-* 的名字（kernfs 把子节点按名字哈希
+串在 `parent->dir.children` 上），与加盘次序无关，所以这条修复不是“冻住了一次的随机”。
+另有一处产物看不到的次序差：上游在写 `sync_action=idle` 之前 pr_err，候选在其后（g195 两份
+strace 的行序），stderr 内容与终态都不受影响。本节的两点修复已在 parity-v69 全量回归里得到确认：752 例 = 752 PASS / 0 FAIL / 0 KNOWN（`.state/parity-v69.txt`）——`grow-shrink-nobk-r5`（`.state/parity-v69.txt:400`）转 PASS，其余所有 `grow-*` 例未被打回去。
+
+## 36. external metadata（`imsm`/`gpt`/`mbr`/`ddf`）：把“拒绝”做成逐字可核对的面（VM g185/g190）
+
+项 2 的目标不是支持容器，而是把四个命令链上的拒绝行为从“候选自造说法”改成上游逐字。上一版
+§7.1 只有一句“external/container 不在项目范围”，本轮用 98 条探针（四轮收敛）把 create/examine/
+assemble/zero-superblock 四条链的退码与文案钉住，顺带把 `-x`/`--spare-devices` 的解析期三门
+与 ddf 的裸盘/形状面一起收掉；ddf 的容器形态仍定性为功能缺口而不是拒绝文案。
+
+### 36.1 取证面
+
+- 探针：`.state/vm-g190-external.sh`（round4 版 md5 `7862b97333bf28f8b04c74178d1f4493`），驱动
+  `.state/vm-g190-drive.sh`（md5 `807a72a7929c9070b0b37d9c8c06f0c6`）。VM 内 root，
+  4 × 64M loop，每行一条输出 `@@@ tag | rc=… | out=… | err=…`（行内换行记作 `~`）。
+- 四个取证轮的语料与报告都在盘上，逐轮的 `x-up.txt`/`x-ca.txt`/`diff.txt` 一行不缺（round3
+  的 `diff.txt` 是本轮拿同一份语料重跑 `.state/g190-diff.py` 补的，不是重新取证）：
+
+  | 轮次 | 探针数 | IDENTICAL | divergent | 本轮收的部分 |
+  |---|---|---|---|---|
+  | round1 | 66 | 52 | 14 | 基线：create/examine/blank/zero 四链的首轮对拼 |
+  | round2 | 76 | 70 | 6 | `brief`/正向 GPT-MBR 组 + `-e ddf` 的 assemble 负路 |
+  | round3 | 88 | 82 | 6 | ddf create 的形状门与逐盘 `container is required` |
+  | round4 | 98 | 95 | **3** | `-x` 三门（`sp-*` 9 支 + `create-*-spare` 4 支）、ddf 繁忙盘/`-q`/all-missing |
+
+  逐轮报告：`.state/g190-fetch/round{1,2,3,4}/diff.txt`；round4 即收口结果，也同步拷了一份到
+  `.state/g190-fetch/diff.txt`。
+- 收口语料：`.state/g190-fetch/x-up.txt`（98 行 98 个 tag，md5 `8151648dc0f383003941b556a2b71b3b`）
+  与 `.state/g190-fetch/x-ca.txt`（同行数，md5 `d2c8664510eb0e3b70120a61694b4a83`）。前缀分布：
+  create 24、`sp-*` 9、examine 8、blank 8、zero 6、`gpt-real-*` 6、`small-ddf-*` 5、`nop-*` 5、
+  brief 5、assemble 3、detail 3、`mbr-brief-*` 3、grow 2、build 2，其余九支单发（add-imsm/
+  migrate-imsm/incremental/query-imsm/run-imsm/seed12/seed12b/`ddf-assemble`/sfdisk-label）。
+- 两侧构件：up = `/sbin/mdadm`（上游 4.3 只读副本，md5 `3509e45abcfd7b27d330fb3d1f1acf2d`，与
+  `/sbin/mdadm.probe` 同一值），ca = 现构件 `target/release/raidman-mdadm`（md5
+  `e9648e9f200b2c03f91fc021e032d0c6`，已含 `-x` 三门与本轮之前的 raid0 收缩）。round1 当时跑的
+  是 `94a060e6…`（额外含 `Kill.c:68-82` 的 imsm `--force` 支）；round2/3 的构件 id 未单独留档，
+  只留了产物本身（`round*/x-ca.txt`）。
+
+### 36.2 create 链：唯一出局点是 `Create.c:662-667`
+
+上游那一发是 `if (st && !st->ss->validate_geometry(st, …, /*subdev=*/NULL, &newsize, …,
+c->verbose >= 0)) return 1;`（NULL 在 `Create.c:664`，verbose 实参在 `Create.c:666`），位置
+排在所有级别/盘数门之后、逐盘循环 `Create.c:700` 之前——所以候选不需要真块设备就能复刻，
+单测直接拿 `--create … -e imsm --level=0 -n 2` 断言。
+
+| 探针（g190 tag） | 上游站点 | 可见输出 | 退码 |
+|---|---|---|---|
+| `create-imsm` / `create-imsm-1` / `create-eq-imsm` / `nop-create-l0` | `super-intel-43.c:396` 的 `pr_vrb` 宏 + autolayout 支 `7779-7788`（文案在 7786） | `mdadm: superblock must be set for autolayout, aborting` | 1 |
+| `create-gpt` / `create-gpt-1` | `super-gpt.c:207` 裸 `pr_err` | `mdadm: gpt metadata cannot be used this way` | 1 |
+| `create-mbr` / `create-mbr-1` | `super-mbr.c:193` 裸 `pr_err` | `mdadm: mbr metadata cannot be used this way` | 1 |
+| （g190 无此探针）`-q` 那一支 | `pr_vrb` 展开后的 `verbose &&`，形参值 = false | 无 | 1（按 `mdadm.c` 的 CREATE 退码链） |
+| `create-bogus` / `create-external` | `mdadm.c:398-404` 整张 superlist 落空 | `mdadm: unrecognised metadata identifier: …` | 2 |
+| `create-imsm-ct` / `create-ddf-ct` | `mdadm.c:1476-1480`（先于 autolayout） | `mdadm: no raid-devices specified.` | 1 |
+| `build-imsm` / `build-ddf` | `mdadm.c:1185-1192` 的模式门 | `mdadm: :option --metadata not valid in build mode` | 2 |
+| `grow-imsm` / `grow-gpt` / `migrate-imsm` / `add-imsm` | 同一张模式门（`mdadm.c:1185-1192`，进 mode 名走 `map_num_s()`） | `mdadm: :option --metadata not valid in grow mode` / `… manage mode` | 2 |
+| `create-ddf` | `super-ddf.c:3367-3375`（裸盘）+ `Create.c:804` + `Create.c:897` | 五行（`container is required` 与 `is not suitable` 各两行 + `create aborted`，后者不带句号，`Create.c:897` 而不是 `970`） | 1 |
+| `create-ddf-l1-4` / `create-ddf-l5rs` | `super-ddf.c:3321-3333`（`!dev` 只查 `layout_md2ddf()`）→ `super-ddf.c:585` + `:3330` | 两行：`RAID1 layout 0 with 4 disks is unsupported for DDF` + `DDF does not support level 1 /layout 0 arrays with 4 disks`——形状不过时连逐盘循环都进不去 | 1 |
+| `create-ddf-q`（同形状 + `-q`） | `super-ddf.c:3328`/`:3371` 外面那层 `if (verbose)`（实参 = `Create.c:666` 传的 `c->verbose >= 0`） | 只剩两句 `is not suitable` + `create aborted`，`unsupported`/`container is required` 都被 verbose 拦住 | 1 |
+| `create-ddf-busy` | `super-ddf.c:3383-3387`（O_EXCL 失且 `errno == EBUSY` → `open_container()` 失败） | 每盘两行 `ddf: Cannot use %s: Device or resource busy` + `is not suitable` | 1 |
+| `create-ddf-miss` | `Create.c:886` | `mdadm: Subdevs can't be all missing` | 1 |
+| `create-imsm-spare` / `create-ddf-spare`（`--level=1 … -x 1`） | `Create.c:592-595`（`st && st->ss->external && s->sparedisks`；只有 imsm（`super-intel-43.c:13022`）与 ddf（`super-ddf.c:5164`）有 `.external = 1`） | `mdadm: This metadata type does not support spare disks at create time`（不带句号） | 1 |
+| `create-gpt-spare` / `create-mbr-spare` | 同一支门因 `.external` 不为 1 而直接放行 → 仍出局在 `Create.c:662-667` | `mdadm: gpt\|mbr metadata cannot be used this way`（与不带 `-x` 的 `create-gpt`/`create-mbr` 同形） | 1 |
+
+### 36.3 只读三链：examine / assemble / zero-superblock
+
+imsm 的 `load_super_imsm()`（`super-intel-43.c:5389`）在“盘上没有 IMSM”时最多能打四句，
+具体哪几句由两个开关决定：`ignore_hw_compat`（`Examine.c:91` 置 1、`Kill.c:66-67` 置 1、
+`Assemble.c:300` 显式写 0）与 `IMSM_NO_PLATFORM`（`check_no_platform()`，`super-intel-43.c:643`，
+`lib.c:503-511` 的 `check_env()` 只认 atoi 值等于 1）：
+
+| 开关组合 | 上游站点 | g190 实测行集 |
+|---|---|---|
+| 默认 + `ignore_hw_compat=1`（examine / zero） | `:4777-4779` → `:5415` 那道门被跳过 → `:4536` + `:5445` | `… is not attached to Intel(R) RAID controller.` / `no IMSM anchor on %s` / `Failed to load all information sections on %s` |
+| 默认 + `ignore_hw_compat=0`（assemble） | `:4777-4779` → `:5415-5420` 直接 `return 2`，MPB 不读 | `… is not attached …` / `No OROM/EFI properties for %s`（后两句不出现） |
+| `IMSM_NO_PLATFORM=1`（`nop-*` 那组） | `:4770-4774` 短路 `return 0`，前两句都不打 | `no IMSM anchor on %s` / `Failed to load all information sections on %s` |
+
+上表第二行与第三行**不是同形**：`nop-*` 的 `nop` 指的是 `IMSM_NO_PLATFORM=1`（`.state/vm-g190-external.sh:139-145` 的 `rune`），不是“不给 `-e`”。
+
+- **examine**（`Examine.c:71-117` 的 per-dev 块）：`-e` 定布局走 `dup_super(forcest)`（:81-82），
+  `ignore_hw_compat = 1`（:91），brief/scan 把 devname 传 NULL（:93-95）——上面那三句 pr_err 全
+  被 `if (devname)` 拦住（`brief-imsm`/`blank-brief`/`examine-scan` 三例 out 与 err 皆空）；
+  `load_super` 与紧随的 `load_container` 都失败只是 `continue`（:113-117），**rv 不动**。所以
+  `examine-imsm`/`examine-gpt`/`examine-mbr`/`examine-ddf`/`brief-*` 全部 rc=0（g190 实测），
+  其中 `examine-imsm`/`blank-imsm`/`zero-imsm` 共享上表第一行那三句。gpt/mbr 只有一句
+  `No partition table found on %s`（`super-gpt.c:207`/`super-mbr.c:193`）。
+  候选站点：`examine()` 的两道 external 门（brief 过滤与逐台探测）。
+- **assemble**（`Assemble.c:254` 的 `dup_super` → `:300-302` 的 `load_super`）：返非 0 才轮到
+  `:303-305` 的 `no RAID superblock on %s`，汇总退码在 `:338` 的 `%s has no superblock - assembly
+  aborted` → rc=1。`assemble-imsm`/`blank-assemble` 是“is not attached + No OROM/EFI”两句再补
+  那两句；`nop-assemble`（同一命令 + `IMSM_NO_PLATFORM=1`）前两句换成“no IMSM anchor + Failed
+  to load all information sections”。`--scan` 那一支先返完 `select_devices()` 就报
+  `No arrays found in config file or automatically`（`assemble-scan-*`）。
+  候选站点：`probe_assemble_member()` + `load_super_imsm()` 的 `imsm_no_platform()` 分岔。
+- **zero-superblock**（`Kill()` = `Kill.c:32-89`，四支分叉）：`47-48` 的 force 只放宽 O_EXCL、
+  `50-55` 打不开返 2、`56-59` 只有没给 `-e` 才 guess_super、`60-65` 的 `init_super == NULL` 报
+  `Unrecognised md component device - %s` 返 4、`66-82` 的 load_super 返非 0 时只有
+  `force && rv >= 2` 才抹并补 `superblock zeroed anyway`。gpt/mbr 的 superswitch 表里根本没有
+  `.init_super`（`super-gpt.c:211`、`super-mbr.c:197` 两张表）→ `zero-gpt`/`zero-mbr` rc=4；imsm 有
+  （`super-intel-43.c:13007`）→ `zero-imsm` rc=2（上表第一行那三句）、`zero-force` rc=0
+  （同三句 + `superblock zeroed anyway`）。`mdadm.c:1886-1887` 的 `if (ss) rv |= Kill(...)` 不走
+  `misc_list` 的 `rv &= ~4`，所以 4 能透出来。
+
+### 36.4 ddf：容器仍是功能缺口，但裸盘与形状面已逐字对齐
+
+上游 `-e ddf` 在两条链上真能用：`--create --metadata=ddf --raid-devices=2 --size=16M /dev/md127 …`
+退 0 并打 `container /dev/md127 prepared.`（`.state/g185/t2-up.txt:128-130`），`--examine --metadata=ddf`
+能打完整容器分区表（`:139-154`）。**容器与子阵列语义本身仍挂 §7.1**。
+
+但上一版这里写的“只复刻‘裸盘要容器’那一支会把上游接受的级别/layout 也报成拒绝，所以 ddf
+不进用例”已不成立：收口语料里带 `ddf` 的 tag 共 26 支（round1/2/3 分别 10/17/26 支，round4 不再加
+ddf），本轮新加的 9 支全在 create 链（`create-ddf-l1-3`/`-l1-4`/`-l5rs`/`-l6`/`-lin`/`-q`/`-miss`/`-busy`/`-spare`），
+加上 round1 就有的 `create-ddf` 与 round2 的 `ddf-assemble`、`small-ddf-*` 五支、`zero-force-ddf`，
+把 `validate_geometry_ddf()` 的两条分岔全部钉住，两侧逐字全等：
+
+| 分岔 | 上游站点 | 可见输出 |
+|---|---|---|
+| `!dev` 的 autolayout 只查形状表 | `super-ddf.c:3321-3333` 调 `layout_md2ddf()`（表从 `super-ddf.c:590` 起），文案在 `:585` 与 `:3330` | 两行 `RAID%d layout %x with %d disks is unsupported for DDF` + `DDF does not support level %d /layout %d arrays with %d disks`，退 1，进不到逐盘循环 |
+| 逐盘的裸盘/占用两支 | `super-ddf.c:3367-3375`（O_EXCL 开成功 = 裸盘）与 `:3383-3387`（EBUSY → `open_container()` 失） | 每盘两行（`container is required` / `Cannot use %s: …` + `Create.c:804`），汇总 `Create.c:897` |
+| 两支都在 `if (verbose)` 里 | `super-ddf.c:3328`/`:3371`，实参 = `Create.c:666` 传的 `c->verbose >= 0` | `-q` 只剩 `is not suitable` 与 `create aborted` |
+| 读侧的小盘门 | `load_super_ddf()`（`super-ddf.c:1178-1182`）拿 32MiB 当下限，文案在 `:1180`，外面是 `if (devname)` | `--examine` 打一句仍退 0（`small-ddf-examine`），`--examine --brief`（devname = NULL）一句不打（`small-ddf-brief`），`--assemble` 那支再补 `no RAID superblock` + `has no superblock - assembly aborted`（`small-ddf-assemble`） |
+| 无锚点的 `load_super` | `load_ddf_headers()` 的 `super-ddf.c:899` | `no DDF anchor found on %s`（imsm 是同位置的 `no IMSM anchor`，措辞不同形） |
+
+将来要接的缺口仍然只剩容器与子阵列：`super-ddf.c` 的 `open_container`/`load_container` 链与
+`Create.c` 的 container 入口（g185 真值已有，候选一侧尚未接）。
+
+### 36.5 上游自己的崩溃面不进基线
+
+三条探针拿不到可用基线：`examine-badblocks`（`--examine-badblocks -e imsm`）与 `incremental`（`--incremental -e imsm`）都是 SIGSEGV（rc=139），`IMSM_NO_PLATFORM=1 --create -e imsm` 不给
+`--level` 是 SIGABRT（rc=134，`failed to retrieve scsi serial, aborting`）。候选保持自身稳定行为，
+与 `PARITY-UPSTREAM-CRASH` 同一处理（见 §9 的 `inc-run-scan-known`）。崩溃前的那两行本身仍是
+取证产物：`examine-badblocks` 打的是“is not attached + No OROM/EFI properties”——即
+`ExamineBadblocks()`（`Examine.c:194`，load_super 在 `:215`）调前**没有**置
+`ignore_hw_compat`，与 `Examine.c:91` 那条常规 examine 链分岔；`incremental` 同样两句后再补
+一句 `no RAID superblock on /dev/loop22.`（带句号，那是 `Incremental.c:188` 自己的文案，不是
+`Assemble.c:303-305` 那一句）。
+
+### 36.6 候选落码面与用例
+
+| 站点 | 复刻内容 | 上游链 |
+|---|---|---|
+| `create()` 的 `external_create` 门 | imsm/gpt/mbr 三支逐字文案 + rc=1，排在级别/盘数门之后、逐盘循环之前 | `Create.c:662-667` |
+| `ExternalCreate` / `from_metadata()` | create 链的四支名单（`imsm`/`gpt`/`mbr`/`ddf`，ddf 自 round3 起不再排除） | 同上 + 36.4 |
+| `ddf_create_rejection()` / `ddf_default_layout()` / `layout_md2ddf()` | ddf 的形状表与逐盘两支，含 `if (verbose)` 的实参链 | `super-ddf.c:3321-3333`/`3367-3375`/`3383-3387`、`Create.c:612-615`/`804`/`886`/`897` |
+| `external_super_load()` / `load_super_imsm()` / `load_super_gpt()` / `load_super_mbr()` | 三份只读退化链；`devname = NULL` 时一句不打 | `super-intel-43.c:5389`、`super-gpt.c:69`、`super-mbr.c:71` |
+| `examine()` 的两道门 | brief 过滤与逐台探测，退码 0 | `Examine.c:81-117`、`:93-95` |
+| `probe_assemble_member()` | 失败补 `no RAID superblock on %s`，汇总 rc=1 | `Assemble.c:254`/`:300-305`/`:338` |
+| `zero_superblock()` | gpt/mbr 退 4、imsm 退 2、`--force` 退 0 + `superblock zeroed anyway` | `Kill.c:47-48`/`56-59`/`60-65`/`66-82` |
+
+固化面：parity 新增 `ext-*` 30 例（`scripts/mdadm-parity.sh` 的 run_suite 末段：create 14、
+examine 5、zero 5、assemble 3、brief 2、build 1。含 `ext-create-imsm-quiet`，靠 ref 侧跑上游
+二进制来确认 `-q` 静默；`ext-zero-imsm-force` 钉住 `Kill.c:68-82` 的 `force && rv >= 2` 那一支；
+`ext-assemble-imsm-nop`/`ext-examine-imsm-nop` 钉住 36.3 上表第三行，靠新加的 `CAPTURE_ENV`
+通道给单条用例套 `IMSM_NO_PLATFORM=1`，capture 本身改走 `env`）；core 单测
+`external_super_membership_covers_four_load_super_chains`、`ddf_shape_table_matches_layout_md2ddf`、
+`load_super_ddf_reports_the_negative_gates_verbatim`、`load_super_imsm_is_silent_without_sector_size`、
+`load_super_gpt_reports_sector_size_failure_only_with_devname`、`load_super_mbr_gates_on_boot_signature`、
+`examine_forced_external_metadata_keeps_rc_zero`、
+`zero_superblock_forced_external_metadata_follows_kill_c`、
+`create_rejects_external_metadata_at_the_autolayout_gate`。两侧对拼结果见 36.7。
+
+### 36.7 round3/round4 的增量：ddf 形状面与 `-x` 三门
+
+上一版写完 36.6 时语料只到 round2（76 探针 / 70 IDENTICAL / 6 divergent）。round3/4 把它推到
+98 支，两侧对拼 **95 IDENTICAL / 3 divergent**（`.state/g190-fetch/round4/diff.txt` 末行
+`--- cases=98 identical=95 divergent=3`；那 3 支全是 36.5 的上游崩溃面）。逐轮增量与新增探针：
+
+| 轮 | 探针数 | 结果 | 相对上一轮新增的 tag |
+|---|---|---|---|
+| round1 | 66 | 52 / 14 | （首批） |
+| round2 | 76 | 70 / 6 | `ddf-assemble`、`small-ddf-*` 五支、`mbr-brief-*` 三支、`zero-force-ddf` |
+| round3 | 88 | 82 / 6 | `create-ddf-l1-3`/`-l1-4`/`-l5rs`/`-l6`/`-lin`/`-q`/`-miss`/`-busy`、`create-{imsm,ddf,gpt}-spare`、`seed12b` |
+| round4 | 98 | **95 / 3** | `create-mbr-spare`、`sp-{lvl-first,x-first,linear,twice,junk,zero,badlevel,alias,alias-rev}` |
+
+round3 的 `create-imsm-spare`/`create-ddf-spare`/`create-gpt-spare` 当时是 divergent（候选先报
+中文盘数错），round4 落码后转 IDENTICAL；ddf 的容器/形状面见 36.2 与 36.4 的表，这里只补 `-x` 那一族。
+
+**`-x`/`--spare-devices` 的三门（上游是单遍 getopt 循环，次序即语义）**：
+
+| 站点 | 判据 | 文案 | g190 探针 |
+|---|---|---|---|
+| `mdadm.c:630-634` | `if (s.sparedisks)` —— **非零**才算已设 | `spare-devices set twice: %d and %s`（`%d` 是上次解析出的值，`%s` 是本次 optarg） | `sp-twice` → `set twice: 1 and 2` |
+| `mdadm.c:635-639` | `s.level != UnSet && s.level <= 0 && s.level >= -1` —— 只看 raid0(-4→0)/linear(-1)，**与本次 `-x` 的数值无关** | `spare-devices setting is incompatible with raid level %d`（`s.level`，不是 optarg） | `sp-lvl-first` → `… level 0`；`sp-linear` → `… level -1`；`sp-zero` → 同 `sp-lvl-first`（`-x 0` 也出局） |
+| `mdadm.c:640-644` | `parse_num(&s.sparedisks, optarg) != 0 \|\| s.sparedisks < 0` | `invalid number of spare-devices: %s` | `sp-junk` → `1x`；负数同句 |
+| `mdadm.c:506-510`（`case O(CREATE,'l')`/`--level` 内） | `s.sparedisks > 0 && s.level < 1 && s.level >= -1` —— 只在 `-x` 先出现时命中 | `raid level %s is incompatible with spare-devices setting.`（**%s = 原始 optarg**，别名照印） | `sp-x-first` → `raid level 0 …`；`sp-alias-rev` → `raid level stripe …` |
+
+四支点：全部在解析期 `exit(2)`；`sp-badlevel`（`--level=bogus -x junk`）证明
+`mdadm.c:488-497` 的 invalid raid level 门早于后来的 `-x` 令牌，`sp-alias`（`--level=0` 的别名
+`stripe` 走 `-x` 后置那一支）证明两句文案的分岔只由 argv 次序决定。候选站点：`cli.rs` 的
+`"x"` 分支（三门按上游次序，另把 `mdadm.c:488-497` 的级别门在分支内重放一次）与
+`validate_level()`。
+
+固化面：`cli.rs` 新增单测 `spare_devices_and_level_gates_follow_argv_order`（11 负例 + 3 正例）；
+`scripts/cli-compat.sh` 从 210 个用例标签到 233（本轮 +11 支 spare 族，另 +11 支是 34 节的
+detail-platform 与 1 行新助手内部调用）；`create_rejects_external_metadata_at_the_autolayout_gate`
+里新加的 spare 断言必须给 `--level=1`：raid0 会在 `mdadm.c:635-639` 的解析期门就出局，走不到
+`Create.c:592`；parity 的 `ext-*` 段由这两轮带来六支（`ext-create-ddf-quiet`/`-shape`/`-missing`
+与 `ext-create-{imsm,ddf,gpt}-spare`，`scripts/mdadm-parity.sh:3849-3863`），全段计 30 支（逐名核对：create 14、examine 5、zero 5、assemble 3、brief 2、build 1，parity-v67 报告里 `ext-*` 恰好 30 行）。
+
+
 

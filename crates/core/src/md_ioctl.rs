@@ -61,6 +61,52 @@ pub fn device_sector_size(file: &File) -> Option<u64> {
     (result == 0).then_some(u64::from(size))
 }
 
+/// util.c:1398 get_dev_sector_size() 的带 errno 版本：super-gpt.c:84 的 load_gpt()
+/// 把 devname 原样传下来，ioctl 失败时要拿 `strerror(errno)` 补一句
+/// “Cannot get sector size of %s: %s”，Option 版本给不出这个 errno。
+pub fn device_sector_size_error(file: &File) -> std::result::Result<u64, io::Error> {
+    let mut size: libc::c_uint = 0;
+    let result =
+        unsafe { libc::ioctl(file.as_raw_fd(), BLKSSZGET, &mut size as *mut libc::c_uint) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(size))
+}
+
+/// util.c:1421-1440 test_partition()：拿 BLKPG/BLKPG_DEL_PARTITION 删一个
+/// `pno = 1<<30` 的假分区。整盘回 ENXIO（分区号不存在）、不支持该 ioctl 的
+/// 普通文件回 ENOTTY，这两支都算“不是分区”；分区回 EINVAL 才算。与
+/// policy.c:228-238 靠 `/sys/dev/block/M:m/partition` 的判法同果，但
+/// super-intel-43.c:5395 的 load_super_imsm() 用的就是这条 ioctl。
+pub fn test_partition(file: &File) -> bool {
+    let mut partition = BlkpgPartition {
+        start: 0,
+        length: 0,
+        pno: 1 << 30,
+        devname: [0; 64],
+        volname: [0; 64],
+    };
+    let mut arg = BlkpgIoctlArg {
+        op: BLKPG_DEL_PARTITION,
+        flags: 0,
+        datalen: std::mem::size_of::<BlkpgPartition>() as libc::c_int,
+        data: &mut partition as *mut BlkpgPartition as *mut libc::c_void,
+    };
+    let result = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            BLKPG,
+            &mut arg as *mut BlkpgIoctlArg as *mut libc::c_void,
+        )
+    };
+    if result == 0 {
+        return false;
+    }
+    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    errno != libc::ENXIO && errno != libc::ENOTTY
+}
+
 pub const LEVEL_MULTIPATH: i32 = -4;
 pub const LEVEL_LINEAR: i32 = -1;
 pub const DISK_FAULTY: i32 = 1 << 0;

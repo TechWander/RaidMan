@@ -8,8 +8,8 @@ use chrono::{DateTime, Local, Utc};
 use crate::error::{RaidError, Result};
 use crate::md_ioctl::{
     block_device_path, block_size_sectors, open_block, open_block_readonly,
-    open_block_readonly_direct, LEVEL_LINEAR, LEVEL_MULTIPATH, ROLE_JOURNAL, SB_BITMAP_PRESENT,
-    SB_CLEAN,
+    open_block_readonly_direct, DISK_WRITEMOSTLY, LEVEL_LINEAR, LEVEL_MULTIPATH, ROLE_JOURNAL,
+    SB_BITMAP_PRESENT, SB_CLEAN,
 };
 use crate::sha1::sha1;
 
@@ -1977,13 +1977,27 @@ pub fn layout_name(level: i32, layout: u32) -> String {
         ]
         .get(layout as usize)
         .copied(),
+        // maps.c:49-76 r6layout：16..20 是五个带 `-6` 后缀的独立条目，map_num()
+        // 按表序取第一个同编号的名字，所以 18 不会回落成 “left-symmetric”
+        //（VM g188 两侧真值：--detail 与 --examine 都打 left-symmetric-6）。8..10
+        // 是 r6layout 独占的三个 ddf 名（VM g189 两侧真值：layout 8 打
+        // ddf-zero-restart）；r5layout 里同名条目占用 0/1/2，map_num 命中的是
+        // 前面的形状名，所以 level 5 那侧不需要变。
         6 => match layout {
-            0 | 16 => Some("left-asymmetric"),
-            1 | 17 => Some("right-asymmetric"),
-            2 | 18 => Some("left-symmetric"),
-            3 | 19 => Some("right-symmetric"),
-            4 | 20 => Some("parity-first"),
+            0 => Some("left-asymmetric"),
+            1 => Some("right-asymmetric"),
+            2 => Some("left-symmetric"),
+            3 => Some("right-symmetric"),
+            4 => Some("parity-first"),
             5 => Some("parity-last"),
+            8 => Some("ddf-zero-restart"),
+            9 => Some("ddf-N-restart"),
+            10 => Some("ddf-N-continue"),
+            16 => Some("left-asymmetric-6"),
+            17 => Some("right-asymmetric-6"),
+            18 => Some("left-symmetric-6"),
+            19 => Some("right-symmetric-6"),
+            20 => Some("parity-first-6"),
             _ => None,
         },
         10 => {
@@ -2390,6 +2404,8 @@ pub const CONF_AUTO: usize = 8;
 /// config.c:904-909 交给 policyline()（policy.c:479-503）的两行。
 pub const CONF_POLICY: usize = 9;
 pub const CONF_PART_POLICY: usize = 10;
+/// config.c:910-911 交给 sysfsline()（sysfs.c:1041-1101）的那一行。
+pub const CONF_SYSFS: usize = 11;
 pub const CONF_MONITORDELAY: usize = 12;
 
 /// config.c:732-734 的三个 auto 取值。
@@ -3393,16 +3409,18 @@ impl Super0 {
         Some(superblock)
     }
 
-    /// add_to_super0（super0.c:836-858）：把 disks[number] 填成这台设备并复制为
-    /// this_disk，然后重算校验和。0.90 只保留 ACTIVE|SYNC 两位，writemostly/failfast
-    /// 不进超级块（1.x 是靠 devflags 存的）。
+    /// add_to_super0（super0.c:839-866）：把 disks[number] 的五个字填成这台设备，再把
+    /// 整 128 字节的 disks[number] 拷成 this_disk，最后重算 sb_csum。0.90 只保留
+    /// ACTIVE|SYNC 两位（super0.c:847-848），writemostly/failfast 不进超级块（1.x 是靠
+    /// devflags 存的）。上游既不 memset 那 128 字节也不动其它字段，所以候选同样就地改
+    /// 缓冲区（VM g180 A：新盘的 recovery_cp=0xffffffff 是从样本盘原样带过来的）。
     pub fn for_device(&self, disk: &Super0Disk) -> Self {
-        let mut next = self.clone();
+        let mut raw = self.buffer();
         let number = (disk.number as usize).min(SUPER0_DISKS - 1);
-        next.disks[number] = *disk;
-        next.this_disk = *disk;
-        next.refresh_checksum();
-        next
+        let base = SUPER0_DISKS_OFFSET + number * SUPER0_DISK_BYTES;
+        Self::put_disk(&mut raw, base, disk);
+        raw.copy_within(base..base + SUPER0_DISK_BYTES, SUPER0_DESCRIPTOR_OFFSET);
+        Self::from_raw_recomputed(raw)
     }
 
     /// super0.c:586-597 的 UOPT_SPEC_FORCE_ONE：--force 把落伍盘的事件数抬到 most_recent，
@@ -3419,46 +3437,59 @@ impl Super0 {
     /// 当前设备描述符在 3968，校验和在 152。
     fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = vec![0u8; SUPERBLOCK_BYTES];
-        put_u32(&mut bytes, 0, self.magic);
-        // major_version 在 0.90 恒为 0（Super0 结构体里没留字段，探测时靠它区分 1.x）。
-        put_u32(&mut bytes, 8, self.minor_version);
-        put_u32(&mut bytes, 12, self.patch_version);
-        put_u32(&mut bytes, 20, self.uuid[0]);
-        put_u32(&mut bytes, 24, self.ctime);
-        put_u32(&mut bytes, 28, self.level as u32);
-        put_u32(&mut bytes, 32, self.size);
-        put_u32(&mut bytes, 36, self.nr_disks);
-        put_u32(&mut bytes, 40, self.raid_disks);
-        put_u32(&mut bytes, 44, self.md_minor);
-        put_u32(&mut bytes, 48, self.not_persistent);
-        put_u32(&mut bytes, 52, self.uuid[1]);
-        put_u32(&mut bytes, 56, self.uuid[2]);
-        put_u32(&mut bytes, 60, self.uuid[3]);
-        put_u32(&mut bytes, 128, self.utime);
-        put_u32(&mut bytes, 132, self.state);
-        put_u32(&mut bytes, 136, self.active_disks);
-        put_u32(&mut bytes, 140, self.working_disks);
-        put_u32(&mut bytes, 144, self.failed_disks);
-        put_u32(&mut bytes, 148, self.spare_disks);
-        put_u32(&mut bytes, SUPER0_CSUM_FIELD, self.checksum);
-        put_u32(&mut bytes, 156, self.events_lo);
-        put_u32(&mut bytes, 160, self.events_hi);
-        put_u64(&mut bytes, 176, self.reshape_position);
-        put_u32(&mut bytes, 184, self.new_level as u32);
-        put_u32(&mut bytes, 188, self.delta_disks as u32);
-        put_u32(&mut bytes, 192, self.new_layout);
-        put_u32(&mut bytes, 196, self.new_chunk);
-        put_u32(&mut bytes, 256, self.layout);
-        put_u32(&mut bytes, 260, self.chunk_size);
-        for (index, disk) in self.disks.iter().take(SUPER0_DISKS).enumerate() {
-            Self::put_disk(
-                &mut bytes,
-                SUPER0_DISKS_OFFSET + index * SUPER0_DISK_BYTES,
-                disk,
-            );
-        }
-        Self::put_disk(&mut bytes, SUPER0_DESCRIPTOR_OFFSET, &self.this_disk);
+        self.write_fields(&mut bytes);
         bytes
+    }
+
+    /// 只把建模到的那几个字写进缓冲区。0.90 还有 gvalid_words（字 4）、gtime_cchars
+    /// （字 16）、cp_events（字 41/42）、recovery_cp（字 43）以及盘表里每个 128 字节条目
+    /// 后半段的 name/错误计数这些候选不解释的字，而上游 store_super0 是把 load_super0 读
+    /// 回来的整块 4096 字节原样写回去的，所以重写时必须留住它们。
+    fn write_fields(&self, bytes: &mut [u8]) {
+        put_u32(bytes, 0, self.magic);
+        // major_version 在 0.90 恒为 0（Super0 结构体里没留字段，探测时靠它区分 1.x）。
+        put_u32(bytes, 8, self.minor_version);
+        put_u32(bytes, 12, self.patch_version);
+        put_u32(bytes, 20, self.uuid[0]);
+        put_u32(bytes, 24, self.ctime);
+        put_u32(bytes, 28, self.level as u32);
+        put_u32(bytes, 32, self.size);
+        put_u32(bytes, 36, self.nr_disks);
+        put_u32(bytes, 40, self.raid_disks);
+        put_u32(bytes, 44, self.md_minor);
+        put_u32(bytes, 48, self.not_persistent);
+        put_u32(bytes, 52, self.uuid[1]);
+        put_u32(bytes, 56, self.uuid[2]);
+        put_u32(bytes, 60, self.uuid[3]);
+        put_u32(bytes, 128, self.utime);
+        put_u32(bytes, 132, self.state);
+        put_u32(bytes, 136, self.active_disks);
+        put_u32(bytes, 140, self.working_disks);
+        put_u32(bytes, 144, self.failed_disks);
+        put_u32(bytes, 148, self.spare_disks);
+        put_u32(bytes, SUPER0_CSUM_FIELD, self.checksum);
+        put_u32(bytes, 156, self.events_lo);
+        put_u32(bytes, 160, self.events_hi);
+        put_u64(bytes, 176, self.reshape_position);
+        put_u32(bytes, 184, self.new_level as u32);
+        put_u32(bytes, 188, self.delta_disks as u32);
+        put_u32(bytes, 192, self.new_layout);
+        put_u32(bytes, 196, self.new_chunk);
+        put_u32(bytes, 256, self.layout);
+        put_u32(bytes, 260, self.chunk_size);
+        for (index, disk) in self.disks.iter().take(SUPER0_DISKS).enumerate() {
+            Self::put_disk(bytes, SUPER0_DISKS_OFFSET + index * SUPER0_DISK_BYTES, disk);
+        }
+        Self::put_disk(bytes, SUPER0_DESCRIPTOR_OFFSET, &self.this_disk);
+    }
+
+    /// 重写用的工作缓冲区：盘上读回来的 4096 字节原样拿来，没有就退化成全零。
+    fn buffer(&self) -> Vec<u8> {
+        if self.raw.len() == SUPERBLOCK_BYTES {
+            self.raw.clone()
+        } else {
+            self.to_bytes()
+        }
     }
 
     fn put_disk(bytes: &mut [u8], offset: usize, disk: &Super0Disk) {
@@ -3470,15 +3501,20 @@ impl Super0 {
     }
 
     /// util.c:782 calc_csum 的落盘版：sb_csum 记 0 累加整 4096 字节，高低 32 位再折叠。
+    /// 累加的是**缓冲区本身**而不是重新序列化出来的那份：上游 update_super0 /
+    /// add_to_super0 都是在 load_super0 读回来的 4096 字节上就地改几个字，没建模的那些字
+    /// 必须原样留着（VM g180 A：上游新盘 recovery_cp=0xffffffff，候选重序列化成了 0）。
     fn refresh_checksum(&mut self) {
+        let mut bytes = self.buffer();
         self.checksum = 0;
-        let bytes = self.to_bytes();
+        self.write_fields(&mut bytes);
         let mut sum = 0u64;
         for index in 0..SUPERBLOCK_BYTES / 4 {
             sum += u64::from(le32(&bytes, index * 4));
         }
         self.checksum = ((sum & 0xffff_ffff) + (sum >> 32)) as u32;
-        self.raw = self.to_bytes();
+        put_u32(&mut bytes, SUPER0_CSUM_FIELD, self.checksum);
+        self.raw = bytes;
     }
 
     /// add_internal_bitmap0（super0.c:1148-1197）+ write_bitmap0（super0.c:1219-1263）：
@@ -3651,6 +3687,86 @@ impl Super0 {
             desired | (current & mask),
         );
         Some(Self::from_raw_recomputed(raw))
+    }
+
+    /// load_super0（super0.c:1075-1101）对紧跟尾部 4KiB 超级块那页位图的校验：magic 不是
+    /// BITMAP_MAGIC、或者 uuid 对不上（minor_version<90 时只比 set_uuid0，同
+    /// uuid_from_super0（super0.c:397-411）），就 `goto no_bitmap` 清掉 MD_SB_BITMAP_PRESENT
+    /// 并重算 sb_csum。带回的 `Option<Vec<u8>>` 是盘上那原始 4096 字节 —— store_super0
+    ///（super0.c:901-905）位图在位时会把超级块后面那一页原样再写一次，而 write_bitmap0
+    /// 写的是重建过的 60KiB，两条链要的载荷不一样。
+    pub fn with_validated_bitmap(&self, file: &File, sectors: u64) -> (Self, Option<Vec<u8>>) {
+        let without_bitmap = || {
+            let mut raw = self.raw.clone();
+            if raw.len() >= 136 {
+                let state = le32(&raw, 132);
+                put_u32(&mut raw, 132, state & !(SB_BITMAP_PRESENT as u32));
+            }
+            (Self::from_raw_recomputed(raw), None)
+        };
+        if self.state & SB_BITMAP_PRESENT as u32 == 0 {
+            return (self.clone(), None);
+        }
+        let Some(offset) = Self::bitmap_offset_at_sectors(sectors) else {
+            return without_bitmap();
+        };
+        let Ok(page) = aligned_read(file, offset, SUPERBLOCK_BYTES) else {
+            return without_bitmap();
+        };
+        if page.len() < SUPERBLOCK_BYTES {
+            return without_bitmap();
+        }
+        if le32(&page, 0) != BITMAP_MAGIC {
+            return without_bitmap();
+        }
+        let words = if self.minor_version >= 90 {
+            self.uuid
+        } else {
+            [self.uuid[0], 0, 0, 0]
+        };
+        let mut expected = [0u8; 16];
+        for (index, word) in words.iter().enumerate() {
+            expected[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        if page[8..24] != expected {
+            return without_bitmap();
+        }
+        (self.clone(), Some(page))
+    }
+
+    /// 采样盘的位图区→ write_init_super0（super0.c:938-940）的 `write_bitmap(st, fd,
+    /// NoUpdate)` 要铺下去的 60KiB。add_internal_bitmap0（super0.c:1199-1218）先把首页填进
+    /// 一个 memset(0xff) 的 4096 页，再把后续每页都填 0xFF，共 60KiB，所以副本的形状就是
+    /// “样本盘那页的 bitmap_super（前 256 字节）+ 全 0xFF”（VM g180 G）。
+    pub fn with_copied_bitmap(&self, file: &File, sectors: u64) -> (Self, Vec<u8>) {
+        let (superblock, page) = self.with_validated_bitmap(file, sectors);
+        let Some(page) = page else {
+            return (superblock, Vec::new());
+        };
+        let mut buffer = vec![0xffu8; 60 * 1024];
+        buffer[..BITMAP_SUPER_BYTES].copy_from_slice(&page[..BITMAP_SUPER_BYTES]);
+        (superblock, buffer)
+    }
+
+    /// update_super0（super0.c:729-733）的 UOPT_SPEC_WRITEMOSTLY / UOPT_SPEC_READWRITE。
+    /// 两句改的都是**阵列**的 `sb->state`（`1<<MD_DISK_WRITEMOSTLY` = 512），而不是
+    /// `sb->disks[n].state` —— 上游笔误，`--re-add --writemostly` 落在 0.90 阵列上因此
+    /// 既没把盘标成 writemostly（内核那份 disc.state 里是对的，只有盘下这份额外位丢了），
+    /// 又把阵列 state 抬了一位。候选照搬，登记在 docs/feature-audit.md。
+    pub fn with_readd_writemostly(&self, writemostly: bool) -> Self {
+        let mut raw = self.buffer();
+        let state = le32(&raw, 132);
+        let bit = DISK_WRITEMOSTLY as u32;
+        put_u32(
+            &mut raw,
+            132,
+            if writemostly {
+                state | bit
+            } else {
+                state & !bit
+            },
+        );
+        Self::from_raw_recomputed(raw)
     }
 
     /// store_super0（super0.c:889-907）：写 4096 字节到 MD_NEW_SIZE_SECTORS 处，带内部
@@ -4101,6 +4217,105 @@ mod tests {
             Super0::bitmap_offset_at_sectors(2 * 1024 * 1024),
             Some(offset * 512 + SUPERBLOCK_BYTES as u64)
         );
+    }
+
+    /// add_to_super0（super0.c:843-852）在 load_super0 读回来的缓冲区上只改
+    /// disks[number]/this_disk/sb_csum，recovery_cp 这种没建模的字得原样回到盘上
+    ///（VM g180 A：上游新盘 recovery_cp=0xffffffff，跟着样本盘走）。
+    #[test]
+    fn super0_for_device_preserves_the_unmodelled_words() {
+        let base = Super0::create(&super0_raid1_params()).expect("valid params");
+        let mut raw = base.raw.clone();
+        put_u32(&mut raw, 172, 0xffff_ffff); // recovery_cp（字 43）
+        put_u32(&mut raw, 64, 0x0001_0002); // gtime_cchars（字 16）
+        let slot = SUPER0_DISKS_OFFSET + 2 * SUPER0_DISK_BYTES;
+        put_u32(&mut raw, slot + 32, 0x1234); // disks[2] 条目里 name/错误计数那一段
+        let loaded = Super0::from_raw_recomputed(raw);
+        // 空槽上内核回填的 raid_disk 是 -1，落盘就是 0xffffffff（Manage.c:883-889 从不给它赋值）。
+        let next = loaded.for_device(&Super0Disk {
+            number: 2,
+            major: 7,
+            minor: 21,
+            raid_disk: u32::MAX,
+            state: 0,
+        });
+        assert_eq!(le32(&next.raw, 172), 0xffff_ffff);
+        assert_eq!(le32(&next.raw, 64), 0x0001_0002);
+        assert_eq!(next.disks[2].raid_disk, u32::MAX);
+        assert_eq!(next.this_disk, next.disks[2]);
+        // this_disk 是整 128 字节的 `sb->this_disk = sb->disks[n]`，后半段一并跟过去。
+        assert_eq!(
+            &next.raw[SUPER0_DESCRIPTOR_OFFSET..SUPER0_DESCRIPTOR_OFFSET + SUPER0_DISK_BYTES],
+            &next.raw[slot..slot + SUPER0_DISK_BYTES]
+        );
+        assert!(next.checksum_valid());
+    }
+
+    /// load_super0（super0.c:1075-1101）的位图页校验决定两件事：要不要清
+    /// MD_SB_BITMAP_PRESENT，以及 add 链能不能拿到那 60KiB 副本。
+    #[test]
+    fn super0_bitmap_page_gate_decides_the_copied_payload() {
+        let sectors = 2 * 1024 * 1024;
+        let base = Super0::create(&super0_raid1_params()).expect("valid params");
+        let mut raw = base.raw.clone();
+        put_u32(&mut raw, 132, base.state | SB_BITMAP_PRESENT as u32);
+        let loaded = Super0::from_raw_recomputed(raw);
+        let mut page = vec![0u8; SUPERBLOCK_BYTES];
+        put_u32(&mut page, 0, BITMAP_MAGIC);
+        for (index, word) in loaded.uuid.iter().enumerate() {
+            put_u32(&mut page, 8 + index * 4, *word);
+        }
+        page[BITMAP_SUPER_BYTES..]
+            .iter_mut()
+            .for_each(|byte| *byte = 0xff);
+        let mut tail = page.clone();
+        tail.extend_from_slice(&vec![0xffu8; 60 * 1024 - SUPERBLOCK_BYTES]);
+
+        let file = tempfile::tempfile().expect("tempfile");
+        file.set_len(sectors * 512).expect("set_len");
+        let offset = loaded
+            .write_to_file(&file, sectors, &tail)
+            .expect("write_to_file");
+        let bitmap_start = offset * 512 + SUPERBLOCK_BYTES as u64;
+
+        let (kept, copied) = loaded.with_copied_bitmap(&file, sectors);
+        assert!(kept.checksum_valid());
+        assert_eq!(kept.raw, loaded.raw);
+        assert_eq!(copied.len(), 60 * 1024);
+        assert_eq!(&copied[..BITMAP_SUPER_BYTES], &page[..BITMAP_SUPER_BYTES]);
+        assert!(copied[BITMAP_SUPER_BYTES..]
+            .iter()
+            .all(|byte| *byte == 0xff));
+
+        // magic 不对 → 清位 + 重算 csum，位图一个字节也不带。
+        file.write_at(&vec![0u8; SUPERBLOCK_BYTES], bitmap_start)
+            .expect("wipe magic");
+        let (cleared, copied) = loaded.with_copied_bitmap(&file, sectors);
+        assert_eq!(cleared.state & SB_BITMAP_PRESENT as u32, 0);
+        assert!(cleared.checksum_valid());
+        assert_ne!(cleared.raw, loaded.raw);
+        assert!(copied.is_empty());
+
+        // magic 对但 uuid 不符 → 同样走 no_bitmap。
+        let mut foreign = page.clone();
+        put_u32(&mut foreign, 8, !loaded.uuid[0]);
+        file.write_at(&foreign, bitmap_start).expect("rewrite page");
+        let (mismatched, copied) = loaded.with_validated_bitmap(&file, sectors);
+        assert_eq!(mismatched.state & SB_BITMAP_PRESENT as u32, 0);
+        assert!(copied.is_none());
+    }
+
+    /// super0.c:729-733：`--re-add --writemostly/--readwrite` 改的是阵列 state，不是盘表。
+    #[test]
+    fn super0_readd_writemostly_moves_the_array_state_word() {
+        let base = Super0::create(&super0_raid1_params()).expect("valid params");
+        let bit = DISK_WRITEMOSTLY as u32;
+        let marked = base.with_readd_writemostly(true);
+        assert_eq!(marked.state, base.state | bit);
+        assert_eq!(marked.disks, base.disks);
+        assert_eq!(marked.this_disk, base.this_disk);
+        assert!(marked.checksum_valid());
+        assert_eq!(marked.with_readd_writemostly(false).state, base.state);
     }
 
     /// 上游两条 load_super 都不比超级块校验和：load_super1（super1.c:2315-2337）只查

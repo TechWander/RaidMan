@@ -62,6 +62,29 @@ expect_gate_case() {
   fi
 }
 
+# 只校“整段静默 + 退出码”：--detail-platform 在 verbose<=0 时一个字都不打（见下面
+# g186 P1 段），grep 型断言表达不了“没有输出”，所以单独一个 helper。非 root 依旧先
+# 撞 mdadm.c:1366-1371 的 super-user 门，那一路校门的两行输出。
+expect_gate_quiet_case() {
+  local label="$1" expected_status="$2"
+  shift 2
+  if [[ $EUID != 0 ]]; then
+    expect_case "$label" 1 stderr "$GATE_TEXT" "$@"
+    return
+  fi
+  local status
+  set +e
+  LC_ALL=C RAIDMAN_MDADM=/definitely/not/used RAIDMAN_MDADM_BIN=/definitely/not/used \
+    "$NATIVE_BIN" "$@" >"$tmp/quiet.out" 2>"$tmp/quiet.err"
+  status=$?
+  set -e
+  if [[ "$status" != "$expected_status" ]] || [[ -s "$tmp/quiet.out" ]] || [[ -s "$tmp/quiet.err" ]]; then
+    cat "$tmp/quiet.out" "$tmp/quiet.err" >&2
+    fail "$label 应为退出码 $expected_status 且两路全空 (exit=$status)"
+  fi
+  log "通过: $label (exit=$status)"
+}
+
 # 逐字比对整段 stdout：--udev-rules 的输出只有模板头与规则行，没有 UUID/时间这类
 # 易变字段，顺序、门与截断都能断在这里。非 root 先被 mdadm.c:1366-1371 的 super-user
 # 门挡住（--udev-rules 不是 MISC 的 -E），那一路只校门本身。
@@ -623,5 +646,67 @@ expect_case "manage 的 stop 不能带成员设备" 2 stderr "Must give one of -
 expect_case "manage 的 stop 不绕过 devname 门" 1 stderr \
   'Value "/dev/md999" cannot be set as devname. Reason: Not POSIX compatible.' \
   --manage /dev/md999 --stop
+
+# ---------- --detail-platform：无 IMSM 固件主机的退化面（VM g186 P1 两侧 97 探针逐字全等）----------
+# Detail_Platform()（Detail.c:877-921）只在 ss==NULL 时被 mdadm.c:1543 顶成 scan=1；ss 非空就
+# 按 Detail.c:885-896 单派发，没有 detail_platform 的元数据只留一句
+# “%s metadata is platform independent”（Detail.c:891-892）且 err 保持 1。super-intel.c:2788-2792
+# 的 “no active Intel(R) RAID controller found.” 要 verbose>0，--export 改走
+# export_detail_platform_imsm()（super-intel.c:2873-2886）打 NO_INTEL_DEVICES。--scan 把 err
+# 清零重算（Detail.c:901-920），所以 -e imsm --scan 丢掉了 imsm 那个 2、其余五型全平台无关
+# 时退 0；反过来 -e ddf --scan 会把 imsm 的 2 折回来。
+expect_gate_quiet_case "detail-platform 默认静默" 2 --detail-platform
+expect_gate_case "detail-platform -v 枚举 superlist" 2 stderr "mdadm: checking metadata 0.90" --detail-platform -v
+expect_gate_case "detail-platform -v 的 imsm 退化句" 2 stderr "mdadm: no active Intel(R) RAID controller found." --detail-platform -v
+expect_gate_quiet_case "detail-platform -q -v 仍全静默" 2 --detail-platform -q -v
+expect_gate_case "detail-platform -e imsm -v" 2 stderr "mdadm: no active Intel(R) RAID controller found." --detail-platform -e imsm -v
+expect_gate_case "detail-platform -e imsm --export -v" 2 stderr "mdadm: IMSM_DETAIL_PLATFORM_ERROR=NO_INTEL_DEVICES" --detail-platform -e imsm --export -v
+expect_gate_case "detail-platform -e imsm --scan -v 的 scan 清零退 0" 0 stderr "mdadm: checking metadata gpt" --detail-platform -e imsm --scan -v
+expect_gate_quiet_case "detail-platform -e ddf 退 1 且静默" 1 --detail-platform -e ddf
+expect_gate_case "detail-platform -e ddf -v 平台无关" 1 stderr "mdadm: ddf metadata is platform independent" --detail-platform -e ddf -v
+expect_gate_case "detail-platform -e 1.2 -v 折名 1.x" 1 stderr "mdadm: 1.x metadata is platform independent" --detail-platform -e 1.2 -v
+expect_gate_case "detail-platform -e ddf --scan -v 折进 imsm 的 2" 2 stderr "mdadm: checking metadata imsm" --detail-platform -e ddf --scan -v
+
+# ---------- --spare-devices ↔ --level 的两道互斥门（VM g190 round4 的 sp-* 探针逐字全等）----------
+# 上游是单遍 getopt 循环，同一对冲突按 argv 次序落在两个 case 上，文案也不同形：
+# mdadm.c:635-639（-x 在后，带数字级别）与 mdadm.c:506-510（-x 在前，带原始 optarg）。
+# 634 排在 parse_num 之前，所以 --spare-devices=0 同样出局（门与数值无关）；
+# mdadm.c:630-634 的 “set twice” 用 `if (s.sparedisks)`，非零才算已设。
+expect_case "spare-devices 在 level 之后：数字级别" 2 stderr \
+  "mdadm: spare-devices setting is incompatible with raid level 0" \
+  --create /dev/md9 --raid-devices=2 --level=0 --spare-devices=1 /dev/loop9 /dev/loop10
+expect_case "spare-devices 在 level 之后：linear 折 -1" 2 stderr \
+  "mdadm: spare-devices setting is incompatible with raid level -1" \
+  --create /dev/md9 --raid-devices=2 --level=linear --spare-devices=1 /dev/loop9 /dev/loop10
+expect_case "spare-devices=0 也撞 level 门" 2 stderr \
+  "mdadm: spare-devices setting is incompatible with raid level 0" \
+  --create /dev/md9 --raid-devices=2 --level=0 --spare-devices=0 /dev/loop9 /dev/loop10
+expect_case "spare-devices 在 level 之前：optarg 原文" 2 stderr \
+  "mdadm: raid level 0 is incompatible with spare-devices setting." \
+  --create /dev/md9 --raid-devices=2 --spare-devices=1 --level=0 /dev/loop9 /dev/loop10
+expect_case "spare-disks 别名与 stripe 同判" 2 stderr \
+  "mdadm: raid level stripe is incompatible with spare-devices setting." \
+  --create /dev/md9 --raid-devices=2 --spare-disks=1 --level=stripe /dev/loop9 /dev/loop10
+expect_case "spare-devices 重复赋值" 2 stderr \
+  "mdadm: spare-devices set twice: 1 and 2" \
+  --create /dev/md9 --raid-devices=2 --level=1 --spare-devices=1 --spare-devices=2 \
+  /dev/loop9 /dev/loop10 /dev/loop11
+expect_case "spare-devices 非十进制" 2 stderr \
+  "mdadm: invalid number of spare-devices: 1x" \
+  --create /dev/md9 --raid-devices=2 --level=1 --spare-devices=1x /dev/loop9 /dev/loop10
+expect_case "spare-devices 负数" 2 stderr \
+  "mdadm: invalid number of spare-devices: -2" \
+  --create /dev/md9 --raid-devices=2 --level=1 --spare-devices=-2 /dev/loop9 /dev/loop10
+# 更早的 --level 令牌自己的门（mdadm.c:488-497）在循环里必然先跑，所以非法级别不会被
+# 后来的 -x 文案盖掉。
+expect_case "非法级别先于 spare-devices 报错" 2 stderr "mdadm: invalid raid level: bogus" \
+  --create /dev/md9 --raid-devices=2 --level=bogus --spare-devices=junk /dev/loop9 /dev/loop10
+expect_case "重复级别先于 spare-devices 报错" 2 stderr \
+  "mdadm: raid level may only be set once.  Second value is raid5." \
+  --create /dev/md9 --raid-devices=2 --level=raid1 --level=raid5 --spare-devices=junk \
+  /dev/loop9 /dev/loop10 /dev/loop11
+# -x 只在 CREATE 有 case（mdadm.c:629），BUILD 先被 mdadm.c:1185-1192 的模式门拦下。
+expect_case "spare-devices 不能配 --build" 2 stderr ":option --spare-devices not valid in build mode" \
+  --build /dev/md9 --level=0 --raid-devices=2 --spare-devices=1 /dev/loop9 /dev/loop10
 
 log "原生兼容 CLI 契约通过；未执行 mdadm 程序"

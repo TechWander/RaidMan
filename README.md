@@ -203,6 +203,10 @@ alongside `SHA256SUMS`/`MD5SUMS`; the Gitee mirror keeps them in the repository 
 [`release/`](release/). Artifact identity, the verification coverage per target and the known limits are in
 [docs/release-notes/v0.1.md](docs/release-notes/v0.1.md).
 
+Publishing is a CI job, not a laptop step: [`.github/workflows/release.yml`](.github/workflows/release.yml)
+runs on a `v*` tag (or a manual run), cross-builds and gates all four targets on a clean runner, and then
+attaches the archives committed under `release/` to the GitHub release using the built-in `GITHUB_TOKEN`.
+
 ## Architecture
 
 ```text

@@ -380,6 +380,10 @@ GitHub 侧作为 [release `v0.1`](https://github.com/TechWander/RaidMan/releases
 `SHA256SUMS`/`MD5SUMS`；gitee 侧直接随仓库推送在 [`release/`](release/) 目录里。构件身份、各目标的验证
 范围与已知边界见 [docs/release-notes/v0.1.md](docs/release-notes/v0.1.md)。
 
+发布不是开发者机器上的人工步骤：[`.github/workflows/release.yml`](.github/workflows/release.yml) 在推
+`v*` 标签（或手动运行）时触发，先在干净的 runner 上交叉构建四个目标并跑门禁，再用内置的
+`GITHUB_TOKEN` 把仓库 `release/` 里已验收的压缩包挂成 GitHub Release 附件。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |

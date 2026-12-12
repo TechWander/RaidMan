@@ -1,0 +1,177 @@
+name: Release
+
+# 发布流水线：打 v* 标签即触发（也可在 Actions 页面手动运行并填标签）。
+#
+# 两个 job 的分工是有意的，理由写在 docs/release-notes/v0.1.md §1/§5：
+#   cross-build —— 在干净机器上证明同一棵树能为四个 Linux 目标编出来，并在
+#                   x86_64 的 gnu/musl 上对**那两枚产物**跑单测与 CLI 契约。产物只
+#                   作为 workflow artifact 保留 7 天供复核，**不覆盖发布资产**：
+#                   runner 镜像是 glibc 2.39，本机是 2.43，链出来的字节不同，
+#                   替换进去会破坏“包内二进制 = parity-v70 验收那枚”这条证据。
+#   publish     —— 把仓库 release/ 里已验收、已随推送入库的四枚压缩包挂到 GitHub
+#                   Release，用内置 GITHUB_TOKEN（不需要任何人工登录），先校
+#                   SHA256SUMS/MD5SUMS，再校包内 BUILDINFO 记录的构建提交确为本标签祖先。
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的标签（手动运行时填，例如 v0.1）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cross-build:
+    name: build ${{ matrix.slug }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-x86_64-gnu
+            triple: x86_64-unknown-linux-gnu
+            apt: ''
+            run_tests: true
+          - slug: linux-x86_64-musl
+            triple: x86_64-unknown-linux-musl
+            apt: musl-tools
+            run_tests: true
+          - slug: linux-aarch64-gnu
+            triple: aarch64-unknown-linux-gnu
+            apt: gcc-aarch64-linux-gnu
+            run_tests: false
+          - slug: linux-armv7-gnueabihf
+            triple: armv7-unknown-linux-gnueabihf
+            apt: gcc-arm-linux-gnueabihf
+            run_tests: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: echo "tag=${{ github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          if [ -n '${{ matrix.apt }}' ]; then
+            sudo apt-get install -y --no-install-recommends ${{ matrix.apt }}
+          fi
+
+      - name: Rust stable (with target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Web console
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+
+      - name: Package ${{ matrix.slug }}
+        env:
+          RELEASE_TARGETS: ${{ matrix.slug }}
+          RELEASE_DIR: ${{ runner.temp }}/ci-build
+        run: ./scripts/build-release.sh "${{ steps.version.outputs.tag }}"
+
+      # 只有宿主与 musl 两枚能在 runner 上真跑；两枚 ARM 只到编译，不假装验过。
+      - name: Gate the runnable targets
+        if: matrix.run_tests
+        run: |
+          set -euo pipefail
+          triple='${{ matrix.triple }}'
+          host="$(rustc -vV | awk '/^host: /{print $2}')"
+          if [ "$triple" = "$host" ]; then
+            # 宿主三元组与 build-release.sh 同理：不加 --target 才是交付那枚
+            cargo test --workspace --all-targets --locked
+            bin_dir=target/release
+          else
+            cargo test --workspace --all-targets --target "$triple" --locked
+            bin_dir="target/$triple/release"
+          fi
+          ls -l "$bin_dir/raidman" "$bin_dir/raidman-mdadm"
+          export RAIDMAN_CLI_BIN="$PWD/$bin_dir/raidman"
+          export RAIDMAN_NATIVE_BIN="$PWD/$bin_dir/raidman-mdadm"
+          ./scripts/cli-compat.sh
+          ./scripts/cli-hints.sh
+
+      - name: Upload CI-built archive (comparison only, not the release asset)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-${{ matrix.slug }}
+          path: ${{ runner.temp }}/ci-build/*.tar.gz
+          retention-days: 7
+
+  publish:
+    name: publish release/ archives
+    runs-on: ubuntu-24.04
+    needs: cross-build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: version
+        run: echo "tag=${{ github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify committed archives against their checksum files
+        run: |
+          (cd release && sha256sum -c SHA256SUMS && md5sum -c MD5SUMS)
+          ls -l release/*.tar.gz
+
+      - name: Verify each archive records an ancestor commit
+        run: |
+          set -euo pipefail
+          for f in release/*.tar.gz; do
+            commit="$(tar -xzOf "$f" --wildcards '*/BUILDINFO.txt' | awk '/^git commit/{print $3}')"
+            test -n "$commit" || { echo "$f 没有 BUILDINFO 构建提交"; exit 1; }
+            git cat-file -e "$commit^{commit}" || { echo "$f 记录的 $commit 不在历史里"; exit 1; }
+            git merge-base --is-ancestor "$commit" HEAD \
+              || { echo "$commit 不是 ${{ steps.version.outputs.tag }} 的祖先"; exit 1; }
+            echo "$f: 构建提交 $commit 是标签的祖先"
+          done
+
+      - name: Create the release with its assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          notes="docs/release-notes/${TAG}.md"
+          test -f "$notes" || { echo "缺少 $notes"; exit 1; }
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG 已存在，补齐资产"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              release/*.tar.gz release/SHA256SUMS release/MD5SUMS
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target main \
+              --title "RAIDman ${TAG} (Linux prebuilt archives)" \
+              --notes-file "$notes" \
+              release/*.tar.gz release/SHA256SUMS release/MD5SUMS
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY"

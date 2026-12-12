@@ -3539,3 +3539,94 @@ e2e-api 改到 VM 跑是环境原因不是代码原因：主机 md 层自 12-10 
 
 **一处不是行号的实质更正**：README 与本文原先把候选自造的关键区备份写成 `/run/mdadm/<name>-<pid>.backup`，而 `default_reshape_backup_path()`（现 `native.rs:24712-24719`）落的是 `/run/mdadm/mdadm-grow-<name>.<pid>.backup`（只有 `/run/mdadm` 建不出来才退回 `/tmp`）。已按代码与 parity 现场改为真名（README.md 的 0.90 段、README.zh-CN.md 的 `--grow` 行、本文 §5 综述段 / §5 第 277 行 / §7.1 第 340 行 / 38.7 / 38.11）。
 
+## 39. 交叉打包四个 Linux 目标：两处只在非 glibc 上才暴露的 libc 差异（本轮）
+
+v0.1 要把同一套源码打成 aarch64-gnu / armv7-gnueabihf / x86_64-gnu / x86_64-musl 四枚压缩包
+（`scripts/build-release.sh`，产物与校验值在 `release/`，发布说明见
+[docs/release-notes/v0.1.md](release-notes/v0.1.md)）。打包本身不改兼容行为，但把两个一直埋在
+宿主工具链里的假设打穿了，都值得留案：
+
+### 39.1 环境与 aarch64 target 的残缺安装
+
+构建机原本只有 `x86_64-unknown-linux-gnu` 一个 target，也没有任何交叉 gcc / musl-gcc / docker。
+apt 侧装 `gcc-aarch64-linux-gnu`、`gcc-arm-linux-gnueabihf`（均 15.2.0）、`musl-tools`（1.2.5），
+`rustup target add` 补三个 target。aarch64 那一步先报错：`detected conflict: '…lib/rustlib/aarch64-unknown-linux-gnu/lib/libaddr2line-….rlib'`
+并整体回滚。查该目录只有 62 个文件且**没有 `libcore`/`libstd`/`liballoc`**——是一次残缺安装留下
+的残留文件，不是真冲突；该 rustup 版本不支持 `component add --force`，`component remove` 又说未安装，
+最后直接重跑 `rustup target add aarch64-unknown-linux-gnu` 即补齐 7 个 core/std/alloc 文件（未删任何
+文件）。首轮 aarch64 构建报的 `E0463 can't find crate for core` 同源。
+
+### 39.2 `ioctl` 的 request 参数类型跟着目标 libc 走
+
+musl 构建一次报出 24 处 `E0308: expected i32, found u64`，全在 `md_ioctl.rs` 的常量与调用点。取证
+`libc-0.2.191`：`src/unix/linux_like/linux/gnu/mod.rs:18` 是 `pub type Ioctl = c_ulong;`，
+`src/unix/linux_like/linux/musl/mod.rs:56` 是 `pub type Ioctl = c_int;`——`libc::ioctl` 的第二个
+参数就是这个别名。本项目的 ioctl 号原先硬写成 `libc::c_ulong`，在 musl 下与形参不同型。
+落码方式：常量继续在 `u64` 里按内核 `md_u.h` 的 `_IO` 位段算，最后 `(raw as u32) as libc::Ioctl`
+（先降 `u32` 是因为 musl 侧是 `c_int`，直接 `u64 as c_int` 在 64 位常量上会编译报错），
+`ioctl_request()` 与各常量的类型改成 `libc::Ioctl`，gnu 侧行为不变。
+
+### 39.3 `strerror()` 文案：两种 libc 实测 133 项里 73 项不同
+
+musl 下 3 项单测红：`default_metadata_probe_notes_gate_and_branch`（EBUSY）、
+`load_super_gpt_reports_sector_size_failure_only_with_devname` 与
+`examine_forced_external_metadata_keeps_rc_zero`（ENOTTY）。都是文本断言，不是行为差异。
+取证：13 行 C（`.state/estr.c`，`.state/` 不入库）遍历 errno 1..133 打 `strerror(e)`，分别用
+`gcc` 与 `musl-gcc` 编译执行（输出 `.state/estr-gnu.txt`/`.state/estr-musl.txt`），逐行对拼得
+**73/133 项不同**，其中 41 项 musl 直接回 “No error information”（41、44–59、64–66、68–70、73、76、
+78–83、85–87、109、117–120、132、133）。块设备与文件路径上本项目实际会碰到的 12 项：
+
+| errno | glibc | musl |
+|---|---|---|
+| 5 `EIO` | Input/output error | I/O error |
+| 12 `ENOMEM` | Cannot allocate memory | Out of memory |
+| 16 `EBUSY` | Device or resource busy | Resource busy |
+| 18 `EXDEV` | Invalid cross-device link | Cross-device link |
+| 24 `EMFILE` | Too many open files | No file descriptors available |
+| 25 `ENOTTY` | Inappropriate ioctl for device | Not a tty |
+| 29 `ESPIPE` | Illegal seek | Invalid seek |
+| 36 `ENAMETOOLONG` | File name too long | Filename too long |
+| 40 `ELOOP` | Too many levels of symbolic links | Symbolic link loop |
+| 75 `EOVERFLOW` | Value too large for defined data type | Value too large for data type |
+| 95 `EOPNOTSUPP` | Operation not supported | Not supported |
+| 122 `EDQUOT` | Disk quota exceeded | Quota exceeded |
+
+上游参照二进制跑在 glibc 上，兼容层的文本就得以 glibc 为准，所以 `md_ioctl.rs` 末尾加了一张
+musl-only 的表（12 条 `b"…\0"` 静态串）。关键的一处是文本有**两道入口**：`md_ioctl::strerror()`
+自己调 `libc::strerror`，而 `native.rs` 的 `os_error_text()` 用的是 `io::Error` 的 Display（Rust std
+内部也是 `strerror_r`）。只覆前一道时 3 项仍然红，补上 `io_error_text()` 后 musl 侧 344 + 6 全绿。
+表外 errno 回落目标 libc 自身，不伪装。
+
+### 39.4 为什么这两处要做成“行号中性”：构建对源文件行号敏感
+
+gnu 侧的发布包必须仍然是 parity-v70 验收过的那枚二进制，而本轮实测发现：`cargo build --workspace
+--release --locked` 一侧可精确复现 `raidman-mdadm` md5 `dacb59367db1d88ed0f0d159e23c7acf` 与
+`raidman` `3d56cda361b8fee60d4f199de136b420`（`git checkout --` 后重建逐项全等），但**只要源文件行号
+漂移，产物就变**：在 `md_ioctl.rs` 里插两行空行，md5 立刻变 `6e0ba238…`。原因是 panic 定位元数据带
+`file:line`，二进制里就存着行号。因此交叉改动被逐次逼成最小形态，中间三个版本都因“顺手重构”挨了坑：
+
+| 尝试 | 行号漂移 | gnu 产物 md5 |
+|---|---|---|
+| `IoctlNr` cfg 别名 + 长注释 | +64 | `405f4175…` ✗ |
+| 改用 `libc::Ioctl` 压到恰好 22 行（但 rustfmt 又把 `let raw` 拆行） | +3 | `579d38bf…` ✗ |
+| 空行实验 | +2 | `6e0ba238…` ✗ |
+| 文案表首版（`if let` 块 + 尾部 `map_or_else` 重构，rustfmt 移注释/拆链） | +3 | `483dd599…` ✗ |
+| 定稿：22 行常量块 + 216 行改 1 行 + 新函数追加在 `#[cfg(test)]` 之前 | 0 | `dacb5936…` ✓ |
+
+定稿形态下 `git diff --numstat` 是 `md_ioctl.rs` 99/35（新增全部落在测试模块之前）、`native.rs` 2/2；
+`diff <(git show HEAD:… | sed -n '223,1382p') <(sed -n '223,1382p')` 为空，即被改动区之后的每一行
+行号都未动。另一处同样是“产物身份”而非代码问题：cargo 对 `target/<triple>/` 与 `target/` 会链出
+不同文件（3 002 744 vs 3 002 760 字节，md5 `ccd1806e…` vs `dacb5936…`），所以 `build-release.sh` 对
+宿主三元组刻意不加 `--target`。
+
+### 39.5 本轮四个目标的门禁
+
+| 目标 | 单测 | CLI 契约 | 备注 |
+|---|---|---|---|
+| x86_64-gnu | 344 + 6 ✓ | 239 + 4 ✓ | 与 parity-v70 同枚二进制；`cargo fmt --all -- --check` 零输出；clippy 本轮零新增告警（`md_ioctl.rs` 只剩 675/702/703/1347 四处既有告警，都在本轮改区 10–52/216/1383–1446 之外） |
+| x86_64-musl | 344 + 6 ✓ | 239 + 4 ✓ | `.state/musl-final.log`；静态 ELF 直接在构建机跑，`--version` 正常 |
+| aarch64-gnu / armv7-gnueabihf | 未跑 | 未跑 | 无 ARM 执行环境；仅 `file` 确认 `ELF 64-bit LSB pie executable, ARM aarch64` / `ELF 32-bit LSB pie executable, ARM, EABI5` |
+
+md 层 820 例对拼仍只在 x86_64 VM 上对 glibc 版上游做过，musl 产物未重跑（理由与边界写在
+v0.1 发布说明 §5）。本节不改任何兼容行为，因此 parity 计数不动。
+

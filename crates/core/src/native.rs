@@ -924,7 +924,7 @@ fn dev_open_temp(major: u32, minor: u32) -> Option<File> {
 /// 丢掉，所以无论成败都是空输出退 0（上游实测如此）。
 fn auto_detect() -> Result<CommandOutput> {
     // md_u.h:24 RAID_AUTORUN = _IO(MD_MAJOR = 9, 0x14)。
-    const RAID_AUTORUN: libc::c_ulong = 0x0914;
+    const RAID_AUTORUN: libc::Ioctl = 0x0914u32 as libc::Ioctl;
     if let Some(file) = dev_open_temp(9, 0) {
         let _ = unsafe { libc::ioctl(file.as_raw_fd(), RAID_AUTORUN, 0) };
     }
@@ -1189,7 +1189,7 @@ fn monitor_error(message: &str) -> RaidError {
 
 // 取纯 strerror 文案（"Permission denied"），去掉 Rust Display 的 "(os error N)" 后缀。
 pub(crate) fn os_error_text(error: &std::io::Error) -> String {
-    let text = error.to_string();
+    let text = crate::md_ioctl::io_error_text(error);
     match text.rfind(" (os error") {
         Some(index) => text[..index].to_string(),
         None => text,

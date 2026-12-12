@@ -7,49 +7,49 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{RaidError, Result};
 
-const MD_MAJOR: libc::c_ulong = 9;
-const IOC_NRBITS: libc::c_ulong = 8;
-const IOC_TYPEBITS: libc::c_ulong = 8;
-const IOC_SIZEBITS: libc::c_ulong = 14;
-const IOC_NRSHIFT: libc::c_ulong = 0;
-const IOC_TYPESHIFT: libc::c_ulong = IOC_NRSHIFT + IOC_NRBITS;
-const IOC_SIZESHIFT: libc::c_ulong = IOC_TYPESHIFT + IOC_TYPEBITS;
-const IOC_DIRSHIFT: libc::c_ulong = IOC_SIZESHIFT + IOC_SIZEBITS;
-const IOC_NONE: libc::c_ulong = 0;
-const IOC_WRITE: libc::c_ulong = 1;
-const IOC_READ: libc::c_ulong = 2;
+// libc::ioctl 的 request 参数是 libc 按目标 libc 定好的 Ioctl 别名：glibc 侧 c_ulong、
+// musl 侧 c_int。ioctl 号按内核 md_u.h 的 _IO 编码算，始终落在 32 位内，所以先降到
+// u32 再转该别名，四种 Linux 发布目标（x86_64/aarch64/armv7 的 gnu + x86_64 的 musl）共用。
+const MD_MAJOR: u64 = 9;
+const IOC_NRBITS: u64 = 8;
+const IOC_TYPEBITS: u64 = 8;
+const IOC_SIZEBITS: u64 = 14;
+const IOC_NRSHIFT: u64 = 0;
+const IOC_TYPESHIFT: u64 = IOC_NRSHIFT + IOC_NRBITS;
+const IOC_SIZESHIFT: u64 = IOC_TYPESHIFT + IOC_TYPEBITS;
+const IOC_DIRSHIFT: u64 = IOC_SIZESHIFT + IOC_SIZEBITS;
+const IOC_NONE: u64 = 0;
+const IOC_WRITE: u64 = 1;
+const IOC_READ: u64 = 2;
 
-const fn ioctl_request(
-    direction: libc::c_ulong,
-    number: libc::c_ulong,
-    size: libc::c_ulong,
-) -> libc::c_ulong {
-    (direction << IOC_DIRSHIFT)
+const fn ioctl_request(direction: u64, number: u64, size: u64) -> libc::Ioctl {
+    let raw = (direction << IOC_DIRSHIFT)
         | (size << IOC_SIZESHIFT)
         | (MD_MAJOR << IOC_TYPESHIFT)
-        | (number << IOC_NRSHIFT)
+        | (number << IOC_NRSHIFT);
+    (raw as u32) as libc::Ioctl
 }
 
-pub const GET_ARRAY_INFO: libc::c_ulong = ioctl_request(IOC_READ, 0x11, 72);
-pub const GET_DISK_INFO: libc::c_ulong = ioctl_request(IOC_READ, 0x12, 20);
+pub const GET_ARRAY_INFO: libc::Ioctl = ioctl_request(IOC_READ, 0x11, 72);
+pub const GET_DISK_INFO: libc::Ioctl = ioctl_request(IOC_READ, 0x12, 20);
 // GET_BITMAP_FILE 的 cmd 编码带结构体长度：内核 md_p.h 的 mdu_bitmap_file_info 是
 // char pathname[4096] + __u32 unknown[15] = 4156 字节。内核 md_ioctl_valid() 按完整
 // cmd 比对，长度不符会直接 ENOTTY，所以这里必须用 4156 而不是 pathname 的 64。
-pub const GET_BITMAP_FILE: libc::c_ulong = ioctl_request(IOC_READ, 0x15, 4156);
+pub const GET_BITMAP_FILE: libc::Ioctl = ioctl_request(IOC_READ, 0x15, 4156);
 // md_u.h:32 SET_BITMAP_FILE = _IOW(MD_MAJOR, 0x2b, int)：参数直接是位图文件的 fd，-1 摘除。
-pub const SET_BITMAP_FILE: libc::c_ulong = ioctl_request(IOC_WRITE, 0x2b, 4);
-pub const ADD_NEW_DISK: libc::c_ulong = ioctl_request(IOC_WRITE, 0x21, 20);
-pub const HOT_REMOVE_DISK: libc::c_ulong = ioctl_request(IOC_NONE, 0x22, 0);
-pub const SET_ARRAY_INFO: libc::c_ulong = ioctl_request(IOC_WRITE, 0x23, 72);
-pub const SET_DISK_FAULTY: libc::c_ulong = ioctl_request(IOC_NONE, 0x29, 0);
-pub const RUN_ARRAY: libc::c_ulong = ioctl_request(IOC_WRITE, 0x30, 12);
-pub const STOP_ARRAY: libc::c_ulong = ioctl_request(IOC_NONE, 0x32, 0);
-pub const STOP_ARRAY_RO: libc::c_ulong = ioctl_request(IOC_NONE, 0x33, 0);
-pub const RESTART_ARRAY_RW: libc::c_ulong = ioctl_request(IOC_NONE, 0x34, 0);
-const BLKGETSIZE64: libc::c_ulong = 0x80081272;
-const BLKSSZGET: libc::c_ulong = 0x1268;
+pub const SET_BITMAP_FILE: libc::Ioctl = ioctl_request(IOC_WRITE, 0x2b, 4);
+pub const ADD_NEW_DISK: libc::Ioctl = ioctl_request(IOC_WRITE, 0x21, 20);
+pub const HOT_REMOVE_DISK: libc::Ioctl = ioctl_request(IOC_NONE, 0x22, 0);
+pub const SET_ARRAY_INFO: libc::Ioctl = ioctl_request(IOC_WRITE, 0x23, 72);
+pub const SET_DISK_FAULTY: libc::Ioctl = ioctl_request(IOC_NONE, 0x29, 0);
+pub const RUN_ARRAY: libc::Ioctl = ioctl_request(IOC_WRITE, 0x30, 12);
+pub const STOP_ARRAY: libc::Ioctl = ioctl_request(IOC_NONE, 0x32, 0);
+pub const STOP_ARRAY_RO: libc::Ioctl = ioctl_request(IOC_NONE, 0x33, 0);
+pub const RESTART_ARRAY_RW: libc::Ioctl = ioctl_request(IOC_NONE, 0x34, 0);
+const BLKGETSIZE64: libc::Ioctl = 0x80081272u32 as libc::Ioctl;
+const BLKSSZGET: libc::Ioctl = 0x1268u32 as libc::Ioctl;
 // linux/blkpg.h:34 的 BLKPG = _IO(0x12,105)，子功能由 blkpg_ioctl_arg.op 选。
-const BLKPG: libc::c_ulong = 0x1269;
+const BLKPG: libc::Ioctl = 0x1269u32 as libc::Ioctl;
 const BLKPG_DEL_PARTITION: libc::c_int = 2;
 
 /// util.c:1398 get_dev_sector_size()：BLKSSZGET 打不开就既不写 *sectsizep 也不返回 1，
@@ -213,7 +213,7 @@ pub(crate) fn strerror(error: &io::Error) -> String {
         return error.to_string();
     };
     // SAFETY: strerror 对已知 errno 返回静态字符串，未知值返回 “Unknown error nnn”。
-    let pointer = unsafe { libc::strerror(errno) };
+    let pointer = unsafe { glibc_strerror(errno) };
     if pointer.is_null() {
         return error.to_string();
     }
@@ -1378,6 +1378,70 @@ pub fn read_sysfs(name: &str, attribute: &str) -> Option<String> {
 /// 参数是为了让单测能造出“内核已把 mddev 连 fd 一起销毁”那一支（Assemble.c:1764 的门）。
 pub fn md_sysfs_dir_ready(root: &Path, devnm: &str) -> bool {
     root.join(devnm).join("md").is_dir()
+}
+
+/// musl 与 glibc 的 `strerror()` 文案不一致：把同一份遍历 errno 1..133 的程序分别在
+/// musl-gcc 与 gcc 下跑一遍对拼，块设备/文件路径上会碰到的差异是 EIO、ENOMEM、EBUSY、
+/// EXDEV、EMFILE、ENOTTY、ESPIPE、ENAMETOOLONG、ELOOP、EOVERFLOW、EOPNOTSUPP、EDQUOT
+/// 这 12 项（44-59、117-120 那种 XENIX/socket 号段 musl 直接回 “No error information”，
+/// 本项目取不到）。上游参照二进制是 glibc 构建的，输出契约按它的措辞逐字节对齐，所以
+/// musl 构建命中该表时直接返回 glibc 的静态串，表外的 errno 回落 musl 自己的 strerror。
+#[cfg(target_env = "musl")]
+fn glibc_strerror_bytes(errno: i32) -> Option<&'static [u8]> {
+    Some(match errno {
+        libc::EIO => b"Input/output error\0",
+        libc::ENOMEM => b"Cannot allocate memory\0",
+        libc::EBUSY => b"Device or resource busy\0",
+        libc::EXDEV => b"Invalid cross-device link\0",
+        libc::EMFILE => b"Too many open files\0",
+        libc::ENOTTY => b"Inappropriate ioctl for device\0",
+        libc::ESPIPE => b"Illegal seek\0",
+        libc::ENAMETOOLONG => b"File name too long\0",
+        libc::ELOOP => b"Too many levels of symbolic links\0",
+        libc::EOVERFLOW => b"Value too large for defined data type\0",
+        libc::EOPNOTSUPP => b"Operation not supported\0",
+        libc::EDQUOT => b"Disk quota exceeded\0",
+        _ => return None,
+    })
+}
+
+#[cfg(target_env = "musl")]
+unsafe fn glibc_strerror(errno: i32) -> *const libc::c_char {
+    match glibc_strerror_bytes(errno) {
+        Some(bytes) => bytes.as_ptr().cast(),
+        None => libc::strerror(errno),
+    }
+}
+
+/// 同一张表的取词版本：native.rs 的 os_error_text() 走的是 io::Error 的 Display 文本，
+/// 拿不到指针，只能要 &str。
+#[cfg(target_env = "musl")]
+pub(crate) fn glibc_strerror_word(errno: i32) -> Option<&'static str> {
+    glibc_strerror_bytes(errno)
+        .and_then(|bytes| std::str::from_utf8(&bytes[..bytes.len() - 1]).ok())
+}
+
+/// gnu 构建不需要覆盖任何文案：libc::strerror 就是上游参照用的那一份。
+#[cfg(not(target_env = "musl"))]
+#[inline]
+unsafe fn glibc_strerror(errno: i32) -> *const libc::c_char {
+    libc::strerror(errno)
+}
+
+/// io::Error 的 Display 文本在 musl 下用的也是 musl 措辞，native.rs 的 os_error_text()
+/// 拿的是这段文本而不是指针，所以同一张表再包一个取词入口；gnu 侧就是 error.to_string()。
+#[cfg(target_env = "musl")]
+pub(crate) fn io_error_text(error: &io::Error) -> String {
+    match error.raw_os_error().and_then(glibc_strerror_word) {
+        Some(word) => word.to_string(),
+        None => error.to_string(),
+    }
+}
+
+#[cfg(not(target_env = "musl"))]
+#[inline]
+pub(crate) fn io_error_text(error: &io::Error) -> String {
+    error.to_string()
 }
 
 #[cfg(test)]

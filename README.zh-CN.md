@@ -176,7 +176,12 @@ RAIDman 用 Rust 和 TypeScript 实现 Linux 软件 RAID（md）的日常管理�
 （位图全链、元数据 0.90/1.0/1.1、命名阵列、`--dump`/`--restore`、配置告警族、`--incremental` 整链、
 POLICY → `--udev-rules`）在那一段里是合计记账的，未再按单轮拆分。完整表格（含各轮构件 md5）
 与验收明细见 [docs/release-notes/parity-v70.md](docs/release-notes/parity-v70.md)；
-`parity-v70` 是仓库第一个 git 标签（注解标签，打在收录本发布说明的文档提交上，其父提交 `e5d9bd1` 是代码基线）。
+`parity-v70` 是仓库第一个 git 标签（注解标签，打在收录本发布说明的文档提交上，沿提交链向上第一个代码提交 `e5d9bd1` 是代码基线）。
+
+上表记的是兼容性基线；第一个**打包发布**的版本是 `v0.1`，发布说明见
+[docs/release-notes/v0.1.md](docs/release-notes/v0.1.md)：四枚 Linux 压缩包（提交在仓库的 `release/`，
+GitHub 侧同时作为 release 附件）、各自的 md5/sha256、逐目标的验证范围，以及交叉构建暴露出的两处
+可移植性改动。
 
 ### 真实 mdadm 运行时对比边界
 
@@ -247,7 +252,8 @@ POLICY → `--udev-rules`）在那一段里是合计记账的，未再按单轮�
 │           ├── mdadm.rs       # Rust 原生 raidman-mdadm 兼容入口（源码文件名保留）
 │           └── raidman.rs     # 高级管理 CLI 与服务入口
 ├── web/                       # Vue 3 + TypeScript + Vite
-├── scripts/                   # 安装、开发、测试、CLI 契约、E2E、虚拟机脚本
+├── scripts/                   # 安装、开发、测试、CLI 契约、E2E、虚拟机、打包脚本
+├── release/                   # v0.1 四枚预编译 Linux 包与 SHA256SUMS/MD5SUMS
 ├── deploy/                    # systemd、环境变量和 nginx 模板
 └── docs/                      # 功能审查、效率对比、发布说明、界面截图
 ```
@@ -316,6 +322,12 @@ npm --prefix web run build
 ./scripts/test-all.sh
 ```
 
+交叉打包四枚 Linux 发布压缩包（输出到 `release/`）：
+
+```bash
+./scripts/build-release.sh v0.1
+```
+
 项目使用 `tsc --noEmit` 检查 TypeScript，由 Vite 编译 Vue SFC；当前没有 `vue-tsc` 的 Vue 模板级类型检查。
 
 ## 安装
@@ -345,6 +357,28 @@ sudo systemctl enable --now raidman
 ```
 
 可用 `PREFIX`、`CONFIG_DIR`、`STATE_DIR`、`SKIP_BUILD=1` 自定义安装行为。修改 systemd 路径时需同步调整 unit 中的 `ExecStart`、`WorkingDirectory` 和 `RAIDMAN_WEB_ROOT`。
+
+### 预编译 Linux 包
+
+`v0.1` 提供四枚 Linux 压缩包，由 `scripts/build-release.sh` 在 Ubuntu 26.04（glibc 2.43）上构建：
+
+| 包 | Rust 目标三元组 | 说明 |
+|---|---|---|
+| `raidman-v0.1-linux-x86_64-gnu.tar.gz` | `x86_64-unknown-linux-gnu` | 包内二进制与 parity-v70 验收用过的那枚逐字节相同 |
+| `raidman-v0.1-linux-x86_64-musl.tar.gz` | `x86_64-unknown-linux-musl` | 静态链接，宿主机 glibc 低于 2.43 时用它 |
+| `raidman-v0.1-linux-aarch64-gnu.tar.gz` | `aarch64-unknown-linux-gnu` | 交叉编译，仅有编译证据、未经运行验证 |
+| `raidman-v0.1-linux-armv7-gnueabihf.tar.gz` | `armv7-unknown-linux-gnueabihf` | 交叉编译，仅有编译证据、未经运行验证 |
+
+包内是 `bin/raidman`、`bin/raidman-mdadm` 与 `lib/raidman/web/`，和 `deploy/raidman.service` 期望的
+`/usr/local` 路径一一对应，解压即可：
+
+```bash
+sudo tar -xzf raidman-v0.1-linux-x86_64-gnu.tar.gz -C /usr/local --strip-components=1
+```
+
+GitHub 侧作为 [release `v0.1`](https://github.com/TechWander/RaidMan/releases/tag/v0.1) 的附件发布，附带
+`SHA256SUMS`/`MD5SUMS`；gitee 侧直接随仓库推送在 [`release/`](release/) 目录里。构件身份、各目标的验证
+范围与已知边界见 [docs/release-notes/v0.1.md](docs/release-notes/v0.1.md)。
 
 ## 环境变量
 

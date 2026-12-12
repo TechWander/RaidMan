@@ -180,6 +180,29 @@ Default layout: `/usr/local/bin/raidman`, `/usr/local/bin/raidman-mdadm`, `/usr/
 `/etc/raidman/raidman.env` (0700 dir), `/var/lib/raidman/`. Override with `PREFIX`, `CONFIG_DIR`, `STATE_DIR`,
 `SKIP_BUILD=1`. The installer never creates, overwrites or symlinks `/usr/local/bin/mdadm`.
 
+### Prebuilt Linux packages
+
+`v0.1` ships four Linux tarballs, built by `scripts/build-release.sh` on Ubuntu 26.04 (glibc 2.43):
+
+| Package | Rust target | Note |
+|---|---|---|
+| `raidman-v0.1-linux-x86_64-gnu.tar.gz` | `x86_64-unknown-linux-gnu` | carries the exact binary the parity-v70 run certified, byte-identical |
+| `raidman-v0.1-linux-x86_64-musl.tar.gz` | `x86_64-unknown-linux-musl` | statically linked; use it when the host glibc is older than 2.43 |
+| `raidman-v0.1-linux-aarch64-gnu.tar.gz` | `aarch64-unknown-linux-gnu` | cross-compiled, compile-verified only |
+| `raidman-v0.1-linux-armv7-gnueabihf.tar.gz` | `armv7-unknown-linux-gnueabihf` | cross-compiled, compile-verified only |
+
+Each package holds `bin/raidman`, `bin/raidman-mdadm` and `lib/raidman/web/`, i.e. the same paths
+`deploy/raidman.service` expects under `/usr/local`:
+
+```bash
+sudo tar -xzf raidman-v0.1-linux-x86_64-gnu.tar.gz -C /usr/local --strip-components=1
+```
+
+GitHub publishes them as assets of [release `v0.1`](https://github.com/TechWander/RaidMan/releases/tag/v0.1)
+alongside `SHA256SUMS`/`MD5SUMS`; the Gitee mirror keeps them in the repository under
+[`release/`](release/). Artifact identity, the verification coverage per target and the known limits are in
+[docs/release-notes/v0.1.md](docs/release-notes/v0.1.md).
+
 ## Architecture
 
 ```text
@@ -196,7 +219,8 @@ Default layout: `/usr/local/bin/raidman`, `/usr/local/bin/raidman-mdadm`, `/usr/
 │           └── raidman.rs     # -> raidman (advanced CLI + `serve`)
 ├── web/                       # Vue 3 + TypeScript + Vite SPA
 ├── scripts/                   # dev, install, test-all, cli-compat, cli-hints, e2e-api,
-│                              # integration-test, mdadm-parity, vm-test
+│                              # integration-test, mdadm-parity, vm-test, build-release
+├── release/                   # v0.1 prebuilt Linux tarballs + SHA256SUMS/MD5SUMS
 ├── deploy/                    # raidman.service, raidman.env.example, nginx.conf.example
 └── docs/                      # feature audit, performance comparison, release notes, screenshots
 ```
@@ -419,6 +443,7 @@ SKIP_BUILD=1 ./scripts/e2e-api.sh         # 45 API checks against an isolated si
 sudo env RAIDMAN_ALLOW_DESTRUCTIVE=1 ./scripts/integration-test.sh   # real loop devices
 sudo ./scripts/mdadm-parity.sh            # side-by-side comparison with upstream mdadm
 ./scripts/vm-test.sh                      # sync source to a test VM and run the full suite
+./scripts/build-release.sh v0.1           # cross-build the four Linux release tarballs into release/
 ```
 
 `integration-test.sh` and `mdadm-parity.sh` create and destroy loop devices and md arrays: run them **only
@@ -523,6 +548,12 @@ between v14 and v46 — the bitmap chain, `0.90`/`1.0`/`1.1` metadata, named arr
 disk checks, the whole `--incremental` chain and the POLICY-line → `--udev-rules` generator — are
 logged as the delta of that stretch rather than per round; single-round attribution is only reliable
 from §32 onwards.
+
+Separately from that compatibility-baseline history,
+[docs/release-notes/v0.1.md](docs/release-notes/v0.1.md) records the first *packaged* release: tag
+`v0.1`, the four archives under `release/` with their md5/sha256, the verification coverage per target
+(x86_64-gnu and x86_64-musl ran the unit tests and both CLI contract suites; the two ARM builds are
+compile-verified only) and the two cross-compilation portability fixes that surfaced while building them.
 
 Known boundary markers accepted by the parity script:
 

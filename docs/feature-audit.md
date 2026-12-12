@@ -3706,3 +3706,17 @@ Rust 源码零改动（只动 `.github/workflows/release.yml`、`scripts/build-r
 `release/MD5SUMS` 同步重生。两个 workflow 文件 `yaml.safe_load` 通过，所有 `run:` 块以代入矩阵
 变量后的形式 `bash -n` 通过。parity 计数仍不变：本轮不触及任何兼容行为。
 
+### 40.6 修好之后的 run 48967357994
+
+同一标签重推后五枚 job 全绿：四枚 `cross-build`（每枚 17 步，包括新加的 ELF 机器断言，两枚
+ARM 这次过得了链接）与 `publish`（8 步）。GitHub Release 由流水线创建：
+<https://github.com/TechWander/RaidMan/releases/tag/v0.1>，六个附件。
+
+资产身份用 GitHub 自己算的校验值对拼（REST `releases` 响应里的 `assets[].digest`）：四枚
+`tar.gz` 的 sha256 与 `release/SHA256SUMS` 逐行相等；两枚 sums 文件自身的 sha256
+（`dde2e71d…` / `6b88d1a2…`）也与附件 digest 一致，即下载到的校验文件就是仓库里那一份；
+另外实地拉了一枚 `raidman-v0.1-linux-x86_64-gnu.tar.gz`（4 713 621 字节），本地 sha256
+`96ab93ec…` 与记录相同。标签 `v0.1` 现指向 `aeedf2f`（注解对象 `91009017`），gitee 与 github
+两端的 `main` 与 `v0.1` 完全一致；gitee 侧没有 release 页，四枚压缩包 + 两个校验文件在仓库
+`release/` 目录里（`git ls-tree -r -l HEAD release/` 可看到六个 blob 的字节数）。
+

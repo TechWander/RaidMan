@@ -1,4 +1,4 @@
-26358cccf23fba940d13e54645d7b9567ada4a02261c047398fb96141c7c123c  ./raidman-v0.1-linux-aarch64-gnu.tar.gz
-c0d9b6278ae00240cfecfbf25da23fb5215cec00097184cd427a3a7a1dc85fe4  ./raidman-v0.1-linux-armv7-gnueabihf.tar.gz
-b365f2eef1908f5b5d3ea99e01214139ab6728307a1809ebe69fc1e54bf14f92  ./raidman-v0.1-linux-x86_64-gnu.tar.gz
-424c6c7ed5f9d0c370dbbcb7911e20940fd831794f5213e654e7bc30abc5115d  ./raidman-v0.1-linux-x86_64-musl.tar.gz
+b5ce2477b6736da6779129e3150c6f234ce9030af9c41fd8b6e4934769168e78  ./raidman-v0.1-linux-aarch64-gnu.tar.gz
+bf269237d44b495fcbf2ffaabc8152a1a7d50000aec568e75adaaeb559efe577  ./raidman-v0.1-linux-armv7-gnueabihf.tar.gz
+96ab93ec94e4c864b7de66204450953249769fe5f77e969d93be1f53e5c184a1  ./raidman-v0.1-linux-x86_64-gnu.tar.gz
+bfad8fa07a2868c62983d47dbe5277528a24b81b736a8e1c576b5c76302357e7  ./raidman-v0.1-linux-x86_64-musl.tar.gz

@@ -497,10 +497,11 @@ options and 19 further options/declared gaps — some rows group several spellin
 ### Release notes and version history
 
 [docs/release-notes/parity-v70.md](docs/release-notes/parity-v70.md) is the release record for the
-current baseline (tag `parity-v70`, annotated, pointing at code commit `e5d9bd1` — the repository's
-first tag): artifact md5/size, the gate table, the per-item evidence for what closed since
-parity-v69, the four shapes that stay outside the guarantee by decision, and the full baseline
-history. Case counts come from the per-line tally of each run report (`PASS   `/`FAIL   `/`KNOWN`):
+current baseline (tag `parity-v70`, annotated, placed on the docs commit that carries these notes —
+itself a child of the code baseline `e5d9bd1`; the repository's first tag): artifact md5/size, the gate
+table, the per-item evidence for what closed since parity-v69, the four shapes that stay outside the
+guarantee by decision, and the full baseline history. Case counts come from the per-line tally of each
+run report (`PASS   `/`FAIL   `/`KNOWN`):
 
 | Baseline | Cases | FAIL | KNOWN | What is documented about the run |
 |---|---|---|---|---|

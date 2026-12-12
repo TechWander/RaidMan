@@ -1,6 +1,6 @@
 # RAIDman 发布说明 · parity-v70
 
-> English summary in section 8. 本文件记录 `parity-v70` 基线的构件身份、覆盖状态、验证证据与
+> 第 8 节是英文摘要。本文件记录 `parity-v70` 基线的构件身份、覆盖状态、验证证据与
 > 已知边界。文中每个数字都可在仓库内复算；标注 `.state/…` 的是本地取证产物（该目录不入库），
 > 外部读者请按 `docs/feature-audit.md` 对应章节的记录为准。
 
@@ -8,7 +8,7 @@
 
 | 项 | 值 |
 |---|---|
-| git tag | `parity-v70`（注解标签，对象 `d515e2bb…`） |
+| git tag | `parity-v70`（注解标签，指向收录本发布说明的文档提交） |
 | 代码提交 | `e5d9bd17575ea1a7e64f92740bfb32a8ed8dc88a`（2026-12-12T02:09:10Z） |
 | 兼容入口 | `target/release/raidman-mdadm`，3 002 760 字节，md5 `dacb59367db1d88ed0f0d159e23c7acf` |
 | 管理 CLI / 服务 | `target/release/raidman`，6 886 520 字节，md5 `3d56cda361b8fee60d4f199de136b420` |
@@ -16,8 +16,10 @@
 | 上游参照 | `mdadm - v4.3 - 2024-02-15 - Ubuntu 4.3-1ubuntu2.1`；VM 内只读真值副本 `/sbin/mdadm.probe`（md5 `3509e45abcfd7b27d330fb3d1f1acf2d`） |
 | 验证环境 | VM `raidman-native`，Linux `7.0.0-44-generic`，真实 loop 设备 |
 
-标签指向代码提交本身；本发布说明以及 README 的同步更新落在其后的文档提交里，因此
-`git show parity-v70:README.md` 看到的是打标签当时的文档快照。
+标签故意打在收录本发布说明的文档提交上，这样 `git show parity-v70:docs/release-notes/parity-v70.md`
+直接可取；沿 ancestry 向上第一个代码提交是 `e5d9bd1`（代码基线，2026-12-12T02:09:10Z）。打标签的
+那一串提交只动 `README.md`、`README.zh-CN.md` 与 `docs/`，所以 `parity-v70` 树内的 Rust 源码与
+`scripts/` 与 `e5d9bd1` 逐字节相同，本说明第 1 节的构件 md5 仍然适用。
 
 ## 2. 覆盖状态
 

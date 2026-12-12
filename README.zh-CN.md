@@ -176,7 +176,7 @@ RAIDman 用 Rust 和 TypeScript 实现 Linux 软件 RAID（md）的日常管理�
 （位图全链、元数据 0.90/1.0/1.1、命名阵列、`--dump`/`--restore`、配置告警族、`--incremental` 整链、
 POLICY → `--udev-rules`）在那一段里是合计记账的，未再按单轮拆分。完整表格（含各轮构件 md5）
 与验收明细见 [docs/release-notes/parity-v70.md](docs/release-notes/parity-v70.md)；
-`parity-v70` 是仓库第一个 git 标签（注解标签，指向代码提交 `e5d9bd1`）。
+`parity-v70` 是仓库第一个 git 标签（注解标签，打在收录本发布说明的文档提交上，其父提交 `e5d9bd1` 是代码基线）。
 
 ### 真实 mdadm 运行时对比边界
 

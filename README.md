@@ -182,12 +182,14 @@ Default layout: `/usr/local/bin/raidman`, `/usr/local/bin/raidman-mdadm`, `/usr/
 
 ### Prebuilt Linux packages
 
-`v0.1` ships four Linux tarballs, built by `scripts/build-release.sh` on Ubuntu 26.04 (glibc 2.43):
+`v0.1` ships four Linux tarballs, built by `scripts/build-release.sh` on Ubuntu 26.04 (glibc 2.43). The
+`*-gnu` binaries require glibc ≥ 2.39 at runtime — that is the highest symbol version they reference
+(`GLIBC_2.39`, from `pidfd_spawnp`/`pidfd_getpid`), not the build host's version:
 
 | Package | Rust target | Note |
 |---|---|---|
 | `raidman-v0.1-linux-x86_64-gnu.tar.gz` | `x86_64-unknown-linux-gnu` | carries the exact binary the parity-v70 run certified, byte-identical |
-| `raidman-v0.1-linux-x86_64-musl.tar.gz` | `x86_64-unknown-linux-musl` | statically linked; use it when the host glibc is older than 2.43 |
+| `raidman-v0.1-linux-x86_64-musl.tar.gz` | `x86_64-unknown-linux-musl` | statically linked; use it when the host glibc is older than 2.39 |
 | `raidman-v0.1-linux-aarch64-gnu.tar.gz` | `aarch64-unknown-linux-gnu` | cross-compiled, compile-verified only |
 | `raidman-v0.1-linux-armv7-gnueabihf.tar.gz` | `armv7-unknown-linux-gnueabihf` | cross-compiled, compile-verified only |
 
@@ -204,7 +206,8 @@ alongside `SHA256SUMS`/`MD5SUMS`; the Gitee mirror keeps them in the repository 
 [docs/release-notes/v0.1.md](docs/release-notes/v0.1.md).
 
 Publishing is a CI job, not a laptop step: [`.github/workflows/release.yml`](.github/workflows/release.yml)
-runs on a `v*` tag (or a manual run), cross-builds and gates all four targets on a clean runner, and then
+runs on a `v*` tag (or a manual run), cross-builds all four targets on a clean runner — unit tests and both
+CLI contract suites on the two x86_64 ones, a `readelf` machine assertion on every package — and then
 attaches the archives committed under `release/` to the GitHub release using the built-in `GITHUB_TOKEN`.
 
 ## Architecture

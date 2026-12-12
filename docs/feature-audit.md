@@ -3539,7 +3539,7 @@ e2e-api 改到 VM 跑是环境原因不是代码原因：主机 md 层自 12-10 
 
 **一处不是行号的实质更正**：README 与本文原先把候选自造的关键区备份写成 `/run/mdadm/<name>-<pid>.backup`，而 `default_reshape_backup_path()`（现 `native.rs:24712-24719`）落的是 `/run/mdadm/mdadm-grow-<name>.<pid>.backup`（只有 `/run/mdadm` 建不出来才退回 `/tmp`）。已按代码与 parity 现场改为真名（README.md 的 0.90 段、README.zh-CN.md 的 `--grow` 行、本文 §5 综述段 / §5 第 277 行 / §7.1 第 340 行 / 38.7 / 38.11）。
 
-## 39. 交叉打包四个 Linux 目标：两处只在非 glibc 上才暴露的 libc 差异（本轮）
+## 39. 交叉打包四个 Linux 目标：两处只在非 glibc 上才暴露的 libc 差异（v0.1 打包轮）
 
 v0.1 要把同一套源码打成 aarch64-gnu / armv7-gnueabihf / x86_64-gnu / x86_64-musl 四枚压缩包
 （`scripts/build-release.sh`，产物与校验值在 `release/`，发布说明见
@@ -3629,4 +3629,80 @@ gnu 侧的发布包必须仍然是 parity-v70 验收过的那枚二进制，而�
 
 md 层 820 例对拼仍只在 x86_64 VM 上对 glibc 版上游做过，musl 产物未重跑（理由与边界写在
 v0.1 发布说明 §5）。本节不改任何兼容行为，因此 parity 计数不动。
+
+## 40. 发布交给流水线后的第一次真跑：apt Recommends 坑与一处 glibc 下限误记（本轮）
+
+§39 那四枚压缩包是在开发机上打并手工推的。本轮把它挪进 `.github/workflows/release.yml`（打
+`v*` 标签触发，`publish` 用内置 `GITHUB_TOKEN`，不需要任何人工登录或 PAT），然后第一次真跑就红
+了一半。
+
+### 40.1 观测：run 48965768629
+
+| job | 结论 | 失败位置 |
+|---|---|---|
+| `build linux-x86_64-gnu` | success | 含 `Gate the runnable targets`：344 + 6 单测 + 239 + 4 CLI 契约在 runner 自己链出的产物上全绿 |
+| `build linux-x86_64-musl` | success | 同上 |
+| `build linux-aarch64-gnu` | failure | step 9 `Package linux-aarch64-gnu`（即 `build-release.sh` 里的 `cargo build`） |
+| `build linux-armv7-gnueabihf` | failure | 同上，同一位置 |
+| `publish release/ archives` | skipped | `needs: cross-build`，按设计不部分发布 |
+
+公开可读的只有 `/actions/runs/{id}/jobs`（步骤名 + 结论）；`/actions/jobs/{id}/logs` 返 403、
+`/actions/jobs/{id}/annotations` 返 404，未登录拿不到 stderr 文本——这决定了 40.3 最后一条改进。
+
+### 40.2 根因：交叉链的 libc-dev 是 Recommends，不是 Depends
+
+本机 `apt-cache depends gcc-aarch64-linux-gnu`：
+
+```
+  Depends: cpp-aarch64-linux-gnu
+  Depends: gcc-15-aarch64-linux-gnu
+ |Recommends: libc6-dev-arm64-cross
+  Recommends: <libc-dev-arm64-cross>
+```
+
+`gcc-arm-linux-gnueabihf` 同构（`libc6-dev-armhf-cross`）。也就是说 Debian/Ubuntu 的交叉 gcc 只保证
+有 cc1，**目标系统的 `crt1.o`/`libc.a`/头文件在 Recommends 里**。流水线那句
+`apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu` 因此装出一套链不动 Rust 可执行
+文件的交叉链，而两个宿主 x86_64 job 不受影响（镜像里 `libc6-dev` 本来就全）。开发机当初用默认
+`apt-get install -y`，带进了 `libc6-dev-{arm64,armhf}-cross 2.43-2ubuntu2cross1`，所以 §39 那四轮本地
+构建全绿——“开发机比 runner 多一个 recommends 包”这类差异只在流水线首次真跑才敲得出来。
+
+### 40.3 修法与顺手加的两条断言
+
+- 矩阵里把 `-dev` 包写显式：`apt: gcc-aarch64-linux-gnu libc6-dev-arm64-cross`、
+  `apt: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross`（`--no-install-recommends` 保留）。
+- 新增 `Assert the packaged ELF machine matches the target`：从归档里抽 `bin/raidman` 与
+  `bin/raidman-mdadm`，`readelf -h` 的 `Machine` 必须匹配矩阵声明（`AArch64` / `ARM` /
+  `X86-64`）。这是把 §39.5 里“仅 `file` 确认架构”那条搬进流水线，两枚 ARM 至少不是零断言。
+- 打包步骤 `2>&1 | tee "$RUNNER_TEMP/build-<slug>.log"`（配 `set -euo pipefail`，否则 `tee` 会吞掉
+  退出码），另加一枚 `if: failure()` 步骤把尾部 60 行写进 `$GITHUB_STEP_SUMMARY`：job summary 在无
+  登录的公开页面上也能读，下次红起来不必先解决“怎么拿日志”。
+
+### 40.4 glibc 下限：2.43 是构建机的版本，不是产物的门槛
+
+上一轮文档写的“`*-gnu` 包要求目标机 glibc ≥ 2.43”是从“构建机是 Ubuntu 26.04”直推出来的，实测
+错（过严）：
+
+```sh
+objdump -T target/release/raidman-mdadm | grep -oE 'GLIBC_[0-9.]+' | sort -V -u | tail -1
+# GLIBC_2.39
+objdump -T target/release/raidman-mdadm | awk '/GLIBC_2\.39/{print $NF}' | sort -u
+# pidfd_getpid  pidfd_spawnp
+```
+
+x86_64（宿主）、aarch64、armv7 三组共六枚二进制（`raidman` + `raidman-mdadm`）都是同一对符号
+封顶，它们来自 Rust std 的 pidfd spawn 路径；`readelf -d` 里没有 `DT_RELR`、`readelf -V` 里也没有
+`GLIBC_ABI_*` 标记，所以运行门槛就是该符号版本下限 2.39（Ubuntu 24.04 / Debian 13 / Fedora 40 起），
+而不是构建机的 2.43。这条纠正有一枚现成的交叉证据：run 48965768629 的 ubuntu-24.04 runner（glibc
+恰好 2.39）在**它自己链出的 x86_64-gnu 产物**上跑完了全部单测与 CLI 契约——若下限真是 2.43，
+这些 job 根本跑不起来。已同步修 `scripts/build-release.sh` 的 `GLIBC_NOTE`（会写进包内
+`BUILDINFO.txt` 与 `INSTALL.md`）、双语 README 的预编译包小节、v0.1 发布说明 §5/§6。
+
+### 40.5 本轮的门禁
+
+Rust 源码零改动（只动 `.github/workflows/release.yml`、`scripts/build-release.sh` 的一句提示字符串
+与三份文档），所以 `target/release/` 两枚二进制 md5 仍是 `dacb5936…`/`3d56cda3…`；重打四枚压缩包
+只是让包内 `BUILDINFO.txt`/`INSTALL.md` 跟随新的 glibc 说法与新的构建提交，`release/SHA256SUMS`、
+`release/MD5SUMS` 同步重生。两个 workflow 文件 `yaml.safe_load` 通过，所有 `run:` 块以代入矩阵
+变量后的形式 `bash -n` 通过。parity 计数仍不变：本轮不触及任何兼容行为。
 

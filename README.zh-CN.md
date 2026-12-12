@@ -360,12 +360,14 @@ sudo systemctl enable --now raidman
 
 ### 预编译 Linux 包
 
-`v0.1` 提供四枚 Linux 压缩包，由 `scripts/build-release.sh` 在 Ubuntu 26.04（glibc 2.43）上构建：
+`v0.1` 提供四枚 Linux 压缩包，由 `scripts/build-release.sh` 在 Ubuntu 26.04（glibc 2.43）上构建。
+`*-gnu` 产物的运行时下限是 glibc 2.39——那是二进制里最高的符号版本需求（`GLIBC_2.39`，
+由 `pidfd_spawnp`/`pidfd_getpid` 带入），不是构建机的版本：
 
 | 包 | Rust 目标三元组 | 说明 |
 |---|---|---|
 | `raidman-v0.1-linux-x86_64-gnu.tar.gz` | `x86_64-unknown-linux-gnu` | 包内二进制与 parity-v70 验收用过的那枚逐字节相同 |
-| `raidman-v0.1-linux-x86_64-musl.tar.gz` | `x86_64-unknown-linux-musl` | 静态链接，宿主机 glibc 低于 2.43 时用它 |
+| `raidman-v0.1-linux-x86_64-musl.tar.gz` | `x86_64-unknown-linux-musl` | 静态链接，宿主机 glibc 低于 2.39 时用它 |
 | `raidman-v0.1-linux-aarch64-gnu.tar.gz` | `aarch64-unknown-linux-gnu` | 交叉编译，仅有编译证据、未经运行验证 |
 | `raidman-v0.1-linux-armv7-gnueabihf.tar.gz` | `armv7-unknown-linux-gnueabihf` | 交叉编译，仅有编译证据、未经运行验证 |
 
@@ -381,7 +383,8 @@ GitHub 侧作为 [release `v0.1`](https://github.com/TechWander/RaidMan/releases
 范围与已知边界见 [docs/release-notes/v0.1.md](docs/release-notes/v0.1.md)。
 
 发布不是开发者机器上的人工步骤：[`.github/workflows/release.yml`](.github/workflows/release.yml) 在推
-`v*` 标签（或手动运行）时触发，先在干净的 runner 上交叉构建四个目标并跑门禁，再用内置的
+`v*` 标签（或手动运行）时触发，先在干净的 runner 上交叉构建四个目标——两枚 x86_64 跑单测与
+两套 CLI 契约，每枚包都断言 `readelf` 的机器类型——再用内置的
 `GITHUB_TOKEN` 把仓库 `release/` 里已验收的压缩包挂成 GitHub Release 附件。
 
 ## 环境变量

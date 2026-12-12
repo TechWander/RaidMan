@@ -44,18 +44,26 @@ jobs:
           - slug: linux-x86_64-gnu
             triple: x86_64-unknown-linux-gnu
             apt: ''
+            expect: 'X86-64|x86-64'
             run_tests: true
           - slug: linux-x86_64-musl
             triple: x86_64-unknown-linux-musl
             apt: musl-tools
+            expect: 'X86-64|x86-64'
             run_tests: true
+          # 交叉三元组必须显式带 libc6-dev-*-cross：Ubuntu/Debian 的 gcc-*-linux-gnu
+          # 把它列在 Recommends 而不是 Depends（本机 apt-cache depends 可查），所以
+          # --no-install-recommends 装出来的交叉链只有 cc1 没有 crt1.o/libc 头，
+          # 链接阶段直接失败。首次 v0.1 run 的两枚 ARM job 就是这么红的。
           - slug: linux-aarch64-gnu
             triple: aarch64-unknown-linux-gnu
-            apt: gcc-aarch64-linux-gnu
+            apt: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+            expect: 'AArch64'
             run_tests: false
           - slug: linux-armv7-gnueabihf
             triple: armv7-unknown-linux-gnueabihf
-            apt: gcc-arm-linux-gnueabihf
+            apt: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+            expect: 'ARM'
             run_tests: false
     steps:
       - uses: actions/checkout@v4
@@ -95,7 +103,39 @@ jobs:
         env:
           RELEASE_TARGETS: ${{ matrix.slug }}
           RELEASE_DIR: ${{ runner.temp }}/ci-build
-        run: ./scripts/build-release.sh "${{ steps.version.outputs.tag }}"
+        run: |
+          set -euo pipefail
+          # tee 一份到 RUNNER_TEMP：失败时下一步把它塞进 job summary，
+          # 这样公开页面就能看到错误尾部，不必为了排查去登录拿日志。
+          ./scripts/build-release.sh "${{ steps.version.outputs.tag }}" \
+            2>&1 | tee "$RUNNER_TEMP/build-${{ matrix.slug }}.log"
+
+      - name: Surface the failure tail in the job summary
+        if: failure()
+        run: |
+          set -uo pipefail
+          {
+            echo '### 失败输出（尾部）'
+            echo '```'
+            tail -n 60 "$RUNNER_TEMP"/build-${{ matrix.slug }}.log 2>/dev/null \
+              || echo '(没有构建日志，失败发生在打包步骤之前)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 两枚 ARM 跑不了单测，但至少证明装进包里的确实是目标架构的 ELF、且包与
+      # 三元组没有对错：readelf 的 Machine 字段必须匹配矩阵里声明的那一枚。
+      - name: Assert the packaged ELF machine matches the target
+        run: |
+          set -euo pipefail
+          archive="$(ls "${{ runner.temp }}"/ci-build/*.tar.gz)"
+          stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
+          tar -xzf "$archive" -C "$stage"
+          for bin in "$stage"/*/bin/raidman "$stage"/*/bin/raidman-mdadm; do
+            machine="$(readelf -h "$bin" | awk -F: '/Machine:/{gsub(/^ +/, "", $2); print $2}')"
+            printf '%s: %s\n' "$(basename "$bin")" "$machine"
+            grep -qE '${{ matrix.expect }}' <<< "$machine" \
+              || { echo "$archive 里的 $(basename "$bin") 不是 ${{ matrix.triple }} 的产物"; exit 1; }
+          done
 
       # 只有宿主与 musl 两枚能在 runner 上真跑；两枚 ARM 只到编译，不假装验过。
       - name: Gate the runnable targets

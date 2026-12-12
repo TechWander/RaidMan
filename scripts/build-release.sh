@@ -32,7 +32,7 @@ if [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)"
 else
   TREE_STATE="$COMMIT (clean tracked tree)"
 fi
-GLIBC_NOTE="构建机 Ubuntu 26.04（glibc 2.43 / kernel 7.0 headers）；*-gnu 包要求目标机 glibc >= 2.43，更老的系统请用 *-musl 包。"
+GLIBC_NOTE="构建机 Ubuntu 26.04（glibc 2.43 / kernel 7.0 headers）；产物 .gnu.version_r 的最高需求是 GLIBC_2.39（只有 pidfd_spawnp/pidfd_getpid 两枚符号到该版本），故 *-gnu 包需要目标机 glibc >= 2.39，更老的系统请用 *-musl 包。"
 
 log "版本 $VERSION，构件目录 $OUT，git $COMMIT"
 [[ -d "$ROOT/web/dist" && -f "$ROOT/web/dist/index.html" || "$SKIP_WEB" == 1 ]] \

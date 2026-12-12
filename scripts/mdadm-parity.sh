@@ -1026,6 +1026,19 @@ create_array() {
   cross_examine "$case_name-create" "$OTHER_BIN" "${devices[@]}"
 }
 
+# 0.90 版造盘：形状与 create_array 一致，只把 --metadata 换成 0.90。超级块不在 1.x 那个
+# 固定 4KiB 处而在盘尾保留区（super0.c:869-919），所以盘面比对一律走 save_super0。
+create_array090() {
+  local case_name="$1" level="$2" count="$3"
+  shift 3
+  local devices=("${loops[@]:0:$count}")
+  capture "$case_name-create" "$ARRAY" --create "$ARRAY" --level "$level" \
+    --raid-devices "$count" --metadata 0.90 --size 64M --assume-clean --run "$@" "${devices[@]}"
+  wait_idle "$ARRAY"
+  capture "$case_name-detail" "$ARRAY" --detail "$ARRAY"
+  save_super0 "$case_name-create" "${devices[@]}"
+}
+
 # --incremental 族的造盘：一律用上游 mdadm 建完即停，两侧起点逐字节相同（g79 的
 # $SETUP 同理）。超级块里的 name/uuid 决定 incremental 选哪台，所以名字固定用
 # $ARRAY，随机 uuid 交给 normalize 归一。空壳决定 create_mddev 会不会打
@@ -2945,6 +2958,258 @@ POLICY type=disk domain=unknown' 1
   save_super grow-shrink-nobk-r5 "${loops[@]:0:5}"
   reset_members
 
+  # 0.90 reshape 族（VM g232 D1–D8 两侧真值，见 feature-audit §37.2）。这一族的门全部在
+  # Grow.c 的 CLI/sysfs 面上，不看元数据版本：
+  #   grow-090-level      raid5→raid4 纯级别变化，三门全过 → rc=0 + “level of … changed to raid4”；
+  #   grow-090-spare      raid5→raid6 需要多一块奇偶盘 → Grow.c:3134-3161 的备盘门；
+  #   grow-090-nobk       raid6→raid5 扩容但不给备份 → Grow.c:3449-3451 的 need backup-file 两行；
+  #   grow-090-shrink     raid-devices 4→3 → Grow.c:3315-3323 的 reduce 门三行；
+  #   grow-090-data-offset --data-offset 与 reshape 同用 → Grow.c:2522-2529 的 fallback 先改
+  #     级别、再撞 3401-3405 的 “Cannot update data_offset”、最后 aborting level change；
+  #   grow-090-shrink-bk  同 shrink 但带 --backup-file → 备份文件挡不住 reduce 门（rc 与文案不变）；
+  #   grow-090-r6-5-bk    raid6→raid5 带备份 → 真重塑，fork child_monitor（Grow.c:4453）；
+  #   grow-090-layout-bk  同级改 layout 带备份 → 真重塑，只动 new_layout。
+  # 两支真重塑排在 wait_idle 之后才拍快照：child_monitor 只 load_super/uuid_from_super 取
+  # UUID 定位备份，不写任何超级块，落盘的 reshape 字段全靠内核 md_update_sb 回写。
+  create_array090 grow-090-level-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-level "$ARRAY" --grow "$ARRAY" --level 4
+  sleep 0.5
+  snapshot_state grow-090-level "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-level-idle "$ARRAY"
+  save_super0 grow-090-level-prestop "${loops[@]:0:4}"
+  stop_array grow-090-level-stop
+  save_super0 grow-090-level "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-spare-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-spare "$ARRAY" --grow "$ARRAY" --level 6
+  sleep 0.5
+  snapshot_state grow-090-spare "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-spare-idle "$ARRAY"
+  save_super0 grow-090-spare-prestop "${loops[@]:0:4}"
+  stop_array grow-090-spare-stop
+  save_super0 grow-090-spare "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-nobk-base raid6 4
+  reset_backup_link
+  capture grow-090-nobk "$ARRAY" --grow "$ARRAY" --level 5
+  sleep 0.5
+  snapshot_state grow-090-nobk "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-nobk-idle "$ARRAY"
+  save_super0 grow-090-nobk-prestop "${loops[@]:0:4}"
+  stop_array grow-090-nobk-stop
+  save_super0 grow-090-nobk "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-shrink-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-shrink "$ARRAY" --grow "$ARRAY" --raid-devices 3
+  sleep 0.5
+  snapshot_state grow-090-shrink "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-shrink-idle "$ARRAY"
+  save_super0 grow-090-shrink-prestop "${loops[@]:0:4}"
+  stop_array grow-090-shrink-stop
+  save_super0 grow-090-shrink "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-data-offset-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-data-offset "$ARRAY" --grow "$ARRAY" --level 4 --data-offset 4096
+  sleep 0.5
+  snapshot_state grow-090-data-offset "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-data-offset-idle "$ARRAY"
+  save_super0 grow-090-data-offset-prestop "${loops[@]:0:4}"
+  stop_array grow-090-data-offset-stop
+  save_super0 grow-090-data-offset "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-shrink-bk-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-shrink-bk "$ARRAY" --grow "$ARRAY" --raid-devices 3 \
+    --backup-file "$SUITE_TMP/grow-090-shrink-bk.json"
+  sleep 0.5
+  snapshot_state grow-090-shrink-bk "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-shrink-bk-idle "$ARRAY"
+  save_super0 grow-090-shrink-bk-prestop "${loops[@]:0:4}"
+  stop_array grow-090-shrink-bk-stop
+  save_super0 grow-090-shrink-bk "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-r6-5-bk-base raid6 4
+  reset_backup_link
+  capture grow-090-r6-5-bk "$ARRAY" --grow "$ARRAY" --level 5 \
+    --backup-file "$SUITE_TMP/grow-090-r6-5-bk.json"
+  sleep 0.5
+  snapshot_state grow-090-r6-5-bk "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-r6-5-bk-idle "$ARRAY"
+  save_super0 grow-090-r6-5-bk-prestop "${loops[@]:0:4}"
+  stop_array grow-090-r6-5-bk-stop
+  save_super0 grow-090-r6-5-bk "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-layout-bk-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-layout-bk "$ARRAY" --grow "$ARRAY" --layout parity-first \
+    --backup-file "$SUITE_TMP/grow-090-layout-bk.json"
+  sleep 0.5
+  snapshot_state grow-090-layout-bk "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-layout-bk-idle "$ARRAY"
+  save_super0 grow-090-layout-bk-prestop "${loops[@]:0:4}"
+  stop_array grow-090-layout-bk-stop
+  save_super0 grow-090-layout-bk "${loops[@]:0:4}"
+  reset_members
+
+  # 0.90 阵列的 `--grow --add` 族（VM g235/g237 两侧真值，见 feature-audit §38.6/§38.7）。
+  # 路由在 mdadm.c:1615-1643：`devs_found > 1 && raiddisks == 0 && level == UnSet` 先进
+  # Grow_Add_device()，那道门的第一句就是 “can only add devices to linear arrays”
+  #（Grow.c:98-123，只服务 linear）；给了 --raid-devices/--level 才进 Grow_reshape()。而
+  # reshape 里的加盘没有第二套代码 —— Grow.c:3224-3231 在 impose_level(3163) +
+  # sysfs_freeze_array(3170) 之后直接 Manage_subdevs()，与 --manage --add 走同一条 super0
+  # 写链（第 33 节已闭）：
+  #   grow-090-add-plain  只给 --add（阵列本身也算一个 position arg，devs_found=2）→ 进
+  #     Grow_Add_device 的门，rc=1 且阵列形状/盘上一字不动；
+  #   grow-090-add-level  --level 4 + --add → raid4/4 与 raid5/4 的数据盘数都是 3，
+  #     Grow.c:3414 判等成立 → 不打 Need to backup，新盘按 spare 进阵（slot=none）；
+  #   grow-090-add-disks  --raid-devices 5 + --add → 数据盘 3→4，Grow.c:3413-3423 走 pr_err
+  #     那一支。chunk 默认 512K → (1024×4×3)/(1024×4×5) 的 LCM = 12288 扇区 → 6144K。这一支
+  #     无 --backup-file 也真重塑到底（上游把关键区写进 spare 盘，候选是 README 已记在案的
+  #     自造 /run/mdadm 备份，同 1.x 那一支），所以 .state 两拍都排在 wait_idle 之后：重塑中
+  #     间态的 sync_completed 是内核进度，两侧采样窗不同（VM g236 E3 残差即此）。
+  create_array090 grow-090-add-plain-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-add-plain "$ARRAY" --grow "$ARRAY" --add "${loops[4]}"
+  sleep 0.5
+  snapshot_state grow-090-add-plain "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-add-plain-idle "$ARRAY"
+  save_super0 grow-090-add-plain-prestop "${loops[@]:0:4}"
+  stop_array grow-090-add-plain-stop
+  save_super0 grow-090-add-plain "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-add-level-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-add-level "$ARRAY" --grow "$ARRAY" --level 4 --add "${loops[4]}"
+  sleep 0.5
+  snapshot_state grow-090-add-level "$ARRAY"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-add-level-idle "$ARRAY"
+  save_super0 grow-090-add-level-prestop "${loops[@]:0:5}"
+  stop_array grow-090-add-level-stop
+  save_super0 grow-090-add-level "${loops[@]:0:5}"
+  reset_members
+
+  create_array090 grow-090-add-disks-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-add-disks "$ARRAY" --grow "$ARRAY" --raid-devices 5 --add "${loops[4]}"
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-add-disks "$ARRAY"
+  snapshot_state grow-090-add-disks-idle "$ARRAY"
+  save_super0 grow-090-add-disks-prestop "${loops[@]:0:5}"
+  stop_array grow-090-add-disks-stop
+  save_super0 grow-090-add-disks "${loops[@]:0:5}"
+  reset_members
+
+  # 0.90 的 `--grow --size` 与同值几何族（VM g238/g239 上游真值 + g240 两侧复验，见
+  # feature-audit §38.8/§38.9/§38.10）。上游的容量段长在 Grow_reshape() 自己身上
+  #（Grow.c:1985-2165），做完之后 Grow.c:2171-2181 那道 “See if there is anything else to
+  # do” 门五项全命中就 `goto release` —— reshape_array()（调用点 Grow.c:2373）与它内部的
+  # 两道 spare 门、`Need to backup …K`、关键区备份、fork monitor 一道都轮不到，所以
+  # **只给 --size 时 0.90 不需要 --backup-file**：
+  #   grow-090-size        --size=16M（现值 64M）→ rc=0 + “component size of … has been set
+  #     to 16384K”，四台超级块的 Used Dev Size/Array Size 跟着缩；
+  #   grow-090-size-max    --size=max → 同一支的 MAX_SIZE 分支，内核能给多少给多少，余量按条带
+  #     向下取整（g239 U2：64M 成员给出 65024K，正好少一个 512K 条带）；
+  #   grow-090-size-same   --size=64M（与现值同）→ Grow.c:1985 的进入条件不成立 →
+  #     “<array>: no change requested”，阵列一字不动；
+  #   grow-090-chunk-same  --chunk=512K（与现值同）→ mdadm.c:379-387 把 s.chunk 定成 KiB、
+  #     Grow.c:2173 拿它比 array.chunk_size（字节），单位错配让 no-change 门不成立，改由
+  #     analyse_change 的三门（Grow.c:1694-1702）+ 捷径里的 chunk 写分支
+  #    （Grow.c:3246-3248）判定 → 静默 rc=0、Events 不变；
+  #   grow-090-layout-same --layout=parity-last（与现值同）→ 三门比的是 before/after 布局是否
+  #     相等，同值 → backup_blocks = 0 → 捷径里 layout 写分支还要求 new_layout != array.layout
+  #    （Grow.c:3246-3248）→ 同样静默 rc=0；
+  #   grow-090-size-enospc --size=512M（256M 成员装不下）→ 容量段照写、SET_ARRAY_INFO 被内核
+  #     update_size() 否决 → rc=1 + “Cannot set device size for …: No space left on device”
+  #    （Grow.c:2123-2135），component_size 不变但超级块 Events 仍被内核 +1（g239 U6）。
+  # 六支的两拍都排在 wait_idle 之后：`--size=max` 会触发一次整场 resync（g239 U2 立即态是
+  # `sync_completed=65536 / 130048` + `State : clean, resyncing`），中间态属于内核进度。
+  create_array090 grow-090-size-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-size "$ARRAY" --grow "$ARRAY" --size=16M
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-size "$ARRAY"
+  snapshot_state grow-090-size-idle "$ARRAY"
+  save_super0 grow-090-size-prestop "${loops[@]:0:4}"
+  stop_array grow-090-size-stop
+  save_super0 grow-090-size "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-size-max-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-size-max "$ARRAY" --grow "$ARRAY" --size=max
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-size-max "$ARRAY"
+  snapshot_state grow-090-size-max-idle "$ARRAY"
+  save_super0 grow-090-size-max-prestop "${loops[@]:0:4}"
+  stop_array grow-090-size-max-stop
+  save_super0 grow-090-size-max "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-size-same-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-size-same "$ARRAY" --grow "$ARRAY" --size=64M
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-size-same "$ARRAY"
+  snapshot_state grow-090-size-same-idle "$ARRAY"
+  save_super0 grow-090-size-same-prestop "${loops[@]:0:4}"
+  stop_array grow-090-size-same-stop
+  save_super0 grow-090-size-same "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-chunk-same-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-chunk-same "$ARRAY" --grow "$ARRAY" --chunk=512K
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-chunk-same "$ARRAY"
+  snapshot_state grow-090-chunk-same-idle "$ARRAY"
+  save_super0 grow-090-chunk-same-prestop "${loops[@]:0:4}"
+  stop_array grow-090-chunk-same-stop
+  save_super0 grow-090-chunk-same "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-layout-same-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-layout-same "$ARRAY" --grow "$ARRAY" --layout=parity-last
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-layout-same "$ARRAY"
+  snapshot_state grow-090-layout-same-idle "$ARRAY"
+  save_super0 grow-090-layout-same-prestop "${loops[@]:0:4}"
+  stop_array grow-090-layout-same-stop
+  save_super0 grow-090-layout-same "${loops[@]:0:4}"
+  reset_members
+
+  create_array090 grow-090-size-enospc-base raid5 4 --layout parity-last
+  reset_backup_link
+  capture grow-090-size-enospc "$ARRAY" --grow "$ARRAY" --size=512M
+  wait_idle "$ARRAY"
+  snapshot_state grow-090-size-enospc "$ARRAY"
+  snapshot_state grow-090-size-enospc-idle "$ARRAY"
+  save_super0 grow-090-size-enospc-prestop "${loops[@]:0:4}"
+  stop_array grow-090-size-enospc-stop
+  save_super0 grow-090-size-enospc "${loops[@]:0:4}"
+  reset_members
   create_array grow-size-base raid1 2
   reset_backup_link
   # f2：--array-size 只改上层呈现容量（sysfs array_size），snapshot_state 的 size 字段会反映差异。

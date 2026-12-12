@@ -1373,6 +1373,13 @@ pub fn read_sysfs(name: &str, attribute: &str) -> Option<String> {
         .map(|value| value.trim().to_string())
 }
 
+/// sysfs.c:sysfs_init() 能成的第二个条件：`/sys/block/<devnm>/md` 必须存在且是目录
+/// （第一个条件 fd2devnm() 由 devid2devnm() 承担，见 lib.c:138-175/197-205）。根目录做成
+/// 参数是为了让单测能造出“内核已把 mddev 连 fd 一起销毁”那一支（Assemble.c:1764 的门）。
+pub fn md_sysfs_dir_ready(root: &Path, devnm: &str) -> bool {
+    root.join(devnm).join("md").is_dir()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1385,6 +1392,20 @@ mod tests {
             assert_eq!((numbers.major, numbers.minor), (major, minor));
             assert_eq!(numbers.as_dev_t(), device);
         }
+    }
+
+    #[test]
+    fn sysfs_init_requires_the_md_directory() {
+        // sysfs.c:sysfs_init() 的目录那一半：`/sys/block/<devnm>/md` 不是目录就返回非 0。
+        // 内核把 mddev 连 fd 一起销毁时（本机 7.0.0-30，g218 E1/E5）上游就是在这里失败，
+        // 只打一句 “Unable to initialize sysfs”，不会走到 SET_ARRAY_INFO 的 ENXIO。
+        let root = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(root.path().join("md7").join("md")).expect("md dir");
+        assert!(md_sysfs_dir_ready(root.path(), "md7"));
+        assert!(!md_sysfs_dir_ready(root.path(), "md8"));
+        fs::remove_dir(root.path().join("md7").join("md")).expect("drop md dir");
+        fs::write(root.path().join("md7").join("md"), b"").expect("plain file");
+        assert!(!md_sysfs_dir_ready(root.path(), "md7"));
     }
 
     #[test]

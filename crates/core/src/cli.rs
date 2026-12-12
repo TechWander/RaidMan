@@ -897,6 +897,49 @@ impl MdCommand {
                     .option("--spare-devices")
                     .and_then(|value| value.parse::<usize>().ok())
                     .unwrap_or_default();
+                // Create.c:541-551 的三道级别/盘数门排在设备数量核对（Create.c:596-604）
+                // 之前，所以 `-l6 -n3` 只列一块盘时报的是盘数而不是 “haven't given
+                // enough devices”；`-l5 -n2` 上游根本不拒（Create.c:548 只查 `raiddisks < 2`），
+                // 候选原先自造的“raid5 至少需要 3 个活动设备”把 VM g224 L16 那一例
+                //（raid5/2/parity-last → raid1）整族挡在建阵阶段。BUILD 不走这里：
+                // Build.c:53-117 只有级别与 “-n 恰好等于列出的设备数” 两道门。
+                if self.mode == Some(Mode::Create) {
+                    let level = level_number(self.option("--level").unwrap_or_default());
+                    if level == 6 {
+                        if count < 4 {
+                            return Err(RaidError::Command {
+                                code: 1,
+                                stderr: "mdadm: at least 4 raid-devices needed for level 6\n"
+                                    .into(),
+                            });
+                        }
+                        if count > 256 {
+                            return Err(RaidError::Command {
+                                code: 1,
+                                stderr:
+                                    "mdadm: no more than 256 raid-devices supported for level 6\n"
+                                        .into(),
+                            });
+                        }
+                    }
+                    if level >= 4 && count < 2 {
+                        return Err(RaidError::Command {
+                            code: 1,
+                            stderr: format!(
+                                "mdadm: at least 2 raid-devices needed for level {level}\n"
+                            ),
+                        });
+                    }
+                    // Create.c:552-555：level <= 0 的所有形态（raid0/linear/multipath/
+                    // faulty/container，mdadm.h:1908-1912 给的都是非正数）都不接受备盘，
+                    // 这句仍排在设备数量核对（Create.c:596-604）之前。
+                    if level <= 0 && spares > 0 {
+                        return Err(RaidError::Command {
+                            code: 1,
+                            stderr: "mdadm: This level does not support spare devices\n".into(),
+                        });
+                    }
+                }
                 let listed = self.member_devices().len();
                 if self.mode == Some(Mode::Build) {
                     // Build.c:67：BUILD 只接受 -n 恰好等于列出的设备数（missing 占位
@@ -923,6 +966,29 @@ impl MdCommand {
                         code: 1,
                         stderr: "mdadm: You haven't given enough devices (real or missing) to create this array\n".into(),
                     });
+                }
+                if self.mode == Some(Mode::Create) {
+                    // Create.c:615-623：raid10 的 near×far 必须装得进 -n。默认布局
+                    //（util.c:422-441 的 0x102，near=2×far=1）只在 -n<2 时越界，而那种
+                    // 情形已被上面的 Create.c:548 挡掉，所以未给 --layout 时不必查。
+                    // 布局数值按 util.c:402-421 的 parse_layout_10：nN=0x100+N、
+                    // fN=1+(N<<8)、oN=0x10000+(N<<8)+1，取 (layout&255)*((layout>>8)&255)。
+                    let level = level_number(self.option("--level").unwrap_or_default());
+                    if level == 10 {
+                        if let Some(copies) = self
+                            .option("--layout")
+                            .and_then(|value| raid10_layout_copies(value))
+                        {
+                            if copies > count {
+                                return Err(RaidError::Command {
+                                    code: 1,
+                                    stderr: format!(
+                                        "mdadm: that layout requires at least {copies} devices\n"
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
             }
             Some(Mode::Assemble) => {}
@@ -2434,6 +2500,23 @@ fn raid10_layout_valid(layout: &str) -> bool {
         && digits
             .parse::<u32>()
             .is_ok_and(|copies| (1..=200).contains(&copies))
+}
+
+/// Create.c:617-623 要的 near×far：先按 util.c:402-421 parse_layout_10() 把字符串折成
+/// 布局数（nN=256+N、fN=1+(N<<8)、oN=0x10000+(N<<8)+1），再取
+/// `(layout&255) * ((layout>>8)&255)`。语法不合法时返回 None——那道门在上游发生在
+/// 解析期（mdadm.c OPT_layout），到不了这里。
+fn raid10_layout_copies(layout: &str) -> Option<usize> {
+    if !raid10_layout_valid(layout) {
+        return None;
+    }
+    let number = layout[1..].parse::<u32>().ok()?;
+    let value = match layout.as_bytes()[0] as char {
+        'n' => 256 + number,
+        'o' => 0x10000 + (number << 8) + 1,
+        _ => 1 + (number << 8),
+    };
+    Some(((value & 255) * ((value >> 8) & 255)) as usize)
 }
 
 /// util.c:422-441 parse_layout_faulty()：数字前的那段名字查 faultylayout[]，
@@ -4855,6 +4938,21 @@ mod tests {
             args.extend_from_slice(extra);
             args
         };
+        // Create.c:541-543 的 “raid6 至少 4 盘” 也落在解析阶段，级别合法性那一轮要给它
+        // 一套能过盘数门的参数。
+        let create6 = |extra: &[&'static str]| -> Vec<&'static str> {
+            let mut args = vec![
+                "--create",
+                "/dev/md0",
+                "--raid-devices=4",
+                "/dev/sda",
+                "/dev/sdb",
+                "/dev/sdc",
+                "/dev/sdd",
+            ];
+            args.extend_from_slice(extra);
+            args
+        };
         // mdadm.c:485-505：先报重复、再报非法、最后是 BUILD 白名单，三句都用原始 optarg。
         for (args, expect) in [
             (
@@ -4920,7 +5018,11 @@ mod tests {
             "faulty",
             "container",
         ] {
-            let args = create(&["--level", level]);
+            let args: Vec<&'static str> = if matches!(level, "raid6" | "6") {
+                create6(&["--level", level])
+            } else {
+                create(&["--level", level])
+            };
             assert!(
                 parse(&args).validate().is_ok(),
                 "--create --level={level} 应该被上游接受"
@@ -4970,6 +5072,97 @@ mod tests {
             .to_string()
             .contains("mdadm: a RAID level is needed to Build an array."));
         assert!(parse(&create(&["--level=container"])).validate().is_ok());
+    }
+
+    #[test]
+    fn create_count_and_layout_gates_follow_create_c() {
+        // 只跑 validate()，不碰真设备：这几道门全在 Create.c:533-623 的纯语法段。
+        let counted =
+            |level: &'static str, count: usize, extra: &[&'static str]| -> Vec<&'static str> {
+                let mut args: Vec<&'static str> = vec![
+                    "--create",
+                    "/dev/md0",
+                    "--level",
+                    level,
+                    "--raid-devices",
+                    Box::leak(count.to_string().into_boxed_str()),
+                ];
+                args.extend_from_slice(extra);
+                args
+            };
+        // Create.c:540-543：raid6 少于 4 盘只报盘数，不给 “haven't given enough devices”。
+        let error = rejection(&counted("raid6", 3, &["/dev/sda"])).unwrap();
+        assert_eq!(error.exit_code(), 1);
+        assert!(error
+            .to_string()
+            .contains("at least 4 raid-devices needed for level 6"));
+        // Create.c:544-547：上限 256，句子里不带 “at least”。
+        let error = rejection(&counted("raid6", 257, &["/dev/sda"])).unwrap();
+        assert!(error
+            .to_string()
+            .contains("no more than 256 raid-devices supported for level 6"));
+        // Create.c:548-551：level>=4 才查 2 盘下限；raid5/2 不拒（VM g224 L16 的出发形状）。
+        assert!(rejection(&counted("raid5", 2, &["/dev/sda", "/dev/sdb"])).is_none());
+        // -n1 先撞上 mdadm.c:1320-1326 的 “unusual number of drives”（只有 --force 或
+        // LEVEL_FAULTY 能躲过），所以要带上 --force 才轮到 Create.c:548。
+        let error = rejection(&counted("raid5", 1, &["--force", "missing"])).unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("at least 2 raid-devices needed for level 5"),
+            "{error}"
+        );
+        // 编号非正且不落在 mdadm.c:635-639（0/-1）区间里的级别才能走到 Create.c:552-555；
+        // raid0/linear 在解析期就被 “spare-devices setting is incompatible” 拦下（exit 2）。
+        for level in ["multipath", "faulty", "container"] {
+            let error = rejection(&counted(level, 2, &["--spare-devices=1"])).unwrap();
+            assert_eq!(error.exit_code(), 1, "{level}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("This level does not support spare devices"),
+                "{level} → {error}"
+            );
+        }
+        // raid1 的 level=1 不进这道门（Create.c:552 只看 s->level）；三块列出的盘 = 2 raid + 1 spare。
+        assert!(rejection(&counted(
+            "raid1",
+            2,
+            &["--spare-devices=1", "/dev/sda", "/dev/sdb", "/dev/sdc"]
+        ))
+        .is_none());
+        // Create.c:617-623：near×far 装不进 -n 就退，且排在设备数量核对之后，所
+        // 以盘的个数要先给齐。
+        let error = rejection(&counted(
+            "raid10",
+            3,
+            &["--layout=n4", "/dev/sda", "/dev/sdb", "/dev/sdc"],
+        ))
+        .unwrap();
+        assert!(error
+            .to_string()
+            .contains("that layout requires at least 4 devices"));
+        for layout in ["f3", "o3"] {
+            let error = rejection(&counted(
+                "raid10",
+                2,
+                &["--layout", layout, "/dev/sda", "/dev/sdb"],
+            ))
+            .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("that layout requires at least 3 devices"),
+                "{layout} → {error}"
+            );
+        }
+        // 正好装得下（3×1 == -n3）时必须放行到下一道门，不能把合法布局也拦掉。
+        assert!(rejection(&counted(
+            "raid10",
+            3,
+            &["--layout=n3", "/dev/sda", "/dev/sdb", "/dev/sdc"],
+        ))
+        .is_none());
     }
 
     /// mdadm.c:629-645（-x 的三门）与 mdadm.c:506-510（-x 在前、--level 在后）：上游是
@@ -5157,10 +5350,21 @@ mod tests {
         }
 
         // 合法拼写放行：r5/r6 别名、r10 数字、faulty 表（maps.c:15-142、util.c:422-441）。
+        // raid6 那一例要 4 盘才过得了 Create.c:541-543。
         for args in [
             create(&["--level=raid5", "--parity=left-asymmetric"]),
             create(&["--level=raid5", "--layout=ddf-N-restart"]),
-            create(&["--level=raid6", "--layout=right-symmetric-6"]),
+            vec![
+                "--create",
+                "/dev/md0",
+                "--raid-devices=4",
+                "--level=raid6",
+                "--layout=right-symmetric-6",
+                "/dev/sda",
+                "/dev/sdb",
+                "/dev/sdc",
+                "/dev/sdd",
+            ],
             raid10("f2"),
             create(&["--level=raid0", "--layout=dangerous"]),
             vec![

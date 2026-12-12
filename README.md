@@ -399,7 +399,7 @@ compatibility tests deliberately set them to invalid paths to prove the point.
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --all-targets      # 321 unit tests (315 core + 6 server)
+cargo test --workspace --all-targets      # 350 unit tests (344 core + 6 server)
 cargo build --workspace --release
 
 npm --prefix web ci
@@ -431,10 +431,13 @@ The reference baseline is upstream `mdadm - v4.3` (Ubuntu `4.3-1ubuntu2.1`). `sc
 both implementations against the same loop devices and compares exit codes, stdout/stderr, sysfs state,
 settled superblock fields (0.90 and 1.x) and cross-implementation `--examine` results.
 
-Latest recorded full run (parity-v69, 752 cases): **752 byte-for-byte / semantically identical, 0
-failures, 0 unclassified format diffs, 0 known-boundary hits** — all 752 cases green for the first time.
-parity-v68 (752 cases) had exactly 1 FAIL (`grow-shrink-nobk-r5`, differing only in the device name inside
-`Cannot set new_offset for …`); that difference was traced on VM evidence g195/g196 (§35.10) to the
+Latest recorded full run (parity-v70, 820 cases): **820 byte-for-byte / semantically identical, 0
+failures, 0 unclassified format diffs, 0 known-boundary hits**. v70 is the run where the whole 0.90
+`--grow` family entered the suite for the first time: 752 → 820 because 17 families × 4 rows each
+(`grep`-verified name diff v69/v70: 68 added, 0 removed) — see [docs/feature-audit.md §38.12](docs/feature-audit.md).
+The run before it, parity-v69 (752 cases), was the first with **all** cases green; its single
+predecessor FAIL was parity-v68's `grow-shrink-nobk-r5` (752 cases, 1 FAIL), differing only in the device name inside
+`Cannot set new_offset for …`. That difference was traced on VM evidence g195/g196 (§35.10) to the
 `sra->devs` readdir order (`sysfs.c:284-350`) and `map_dev(major,minor,0)` full name (`mdadm.h:867-870`)
 — both candidate-invented details — and fixed in the binary used for v69. parity-v67 (747 cases, +42) had already retired the last live marker: the
 no-backup shrink family (`grow-shrink-nobk*`, §35) and the external-metadata rejection family (`ext-*`, 30
@@ -448,8 +451,8 @@ from 151 cases at parity-v14 by adding the bitmap chain (internal and file-based
 metadata, named arrays (`/dev/md/<name>` + `/run/mdadm/map`), `--dump`/`--restore`, the config-file warning
 family, the parse-time syntax gates, the create-time filesystem/partition-table checks, the whole
 `--incremental` chain (`Incremental.c:49-644`, 25+ cases) and the POLICY-line → `--udev-rules` generator
-(`policy.c:479-928`). Since then (parity-v46 → v51 → v56 → v59 → v60 → v61 → v62 → v64 → v67 → v68 → v69, 414 → 551 → 575 → 623 → 671 → 673 →
-691 → 705 → 747 → 752 cases without dropping one) the
+(`policy.c:479-928`). Since then (parity-v46 → v51 → v56 → v59 → v60 → v61 → v62 → v64 → v67 → v68 → v69 → v70, 414 → 551 → 575 → 623 → 671 → 673 →
+691 → 705 → 747 → 752 → 820 cases without dropping one) the
 suite picked up the POLICY `auto=` consumer gate (`incpol-*`/`scanpol-*`, 24), the checksum-agnostic
 superblock read side (`csum*`, 33), the `--force` assembly semantics (`force-*`, 30), the `--grow` gate order
 with the RAID1 shortcut and linear `--add` (`grow*`, 61 — family sizes here count the `.state`/`.super`
@@ -499,9 +502,10 @@ Known boundary markers accepted by the parity script:
 ### End-to-end performance against upstream
 
 Same VM, same loop devices, warm cache, alternating A/B, **15 rounds** per scenario, median of wall clock.
-The delivery binaries (latest: `raidman-mdadm` md5 `7b5ca17d…`, with the §35.10 readdir-order and
-`map_dev()` fixes; g196 verified, parity-v69 = **752 cases / 752 byte-identical / 0 known boundary /
-0 fail**; prior parity-v67 baseline `e9648e9f…`) back
+The delivery binaries (latest: `raidman-mdadm` md5 `dacb5936…`, i.e. the §35.10 readdir-order and
+`map_dev()` fixes plus the grow size-section / same-value geometry branches of §38.9–§38.10; g240 verified,
+parity-v70 = **820 cases / 820 byte-identical / 0 known boundary /
+0 fail**; the parity-v69 binary was md5 `7b5ca17d…`; prior parity-v67 baseline `e9648e9f…`) back
 the full parity run and `scripts/test-all.sh`; the bench-v23
 medians below were sampled on the earlier baseline binary `04ebdad3…` (parity-v59) and carry over, since
 v60 only adds `--prefer` (default-off) plus the re-add paths, v61 only tweaks two parse-time gates
@@ -605,9 +609,23 @@ report, error hints, sync-speed trend) is in [docs/feature-audit.md](docs/featur
   member walk order, which upstream takes from the `readdir()` order of `/sys/block/md*/md` as built by
   `sysfs.c:284-350` rather than from slot order, and the name itself, `map_dev(major, minor, 0)`
   (`Grow.c:2503`/`2560`, i.e. `/dev/loop22`, not a bare `loop19`) — both fixed and re-verified byte-identical
-  by g196 (§35.10), confirmed by parity-v69 (752 cases, all green). What is still refused is the
-  reshape family on **0.90** metadata (`--size`/`--raid-devices`/`--layout`/`--chunk`/`--level`, §35.7):
-  super0 needs the tail-of-disk key-region backup plus power-cut cases before it can be claimed.
+  by g196 (§35.10), confirmed by parity-v69 (752 cases, all green) and parity-v70 (820 cases, all green). **The reshape family on 0.90
+  metadata is now closed on the CLI/sysfs side too** (§38.2/§38.6/§38.7/§38.9/§38.10): the candidate used
+  to refuse the whole family with one internal error as soon as `major_version == 0`, yet upstream never
+  writes a component superblock there either — `reshape_super()` returns 0 for non-external metadata
+  (`Grow.c:871-872`) and every on-disk reshape field comes back through the kernel's `super_90_store()`
+  (`md.c:1663-1671`) — so `--level`, `--raid-devices`, `--layout`, `--data-offset`, `--add`, `--size` and
+  `--chunk` (including the same-value shapes, where `mdadm.c:379-387` really does hand `Grow.c:2173` a KiB
+  value to compare against a byte one) are transcribed gate by gate. Evidence: g232 D1–D8 at 516/516
+  identical lines, g235–g237 for `--add`, g238/g239 for the upstream truth of the geometry family and g240
+  for the re-verification, which leaves only three reshaping-in-flight `Events` samples apart. parity-v70 exercises all
+  seventeen 0.90 grow families — `grow-090-*` (8), `grow-090-add-*` (3) and the six new
+  `grow-090-size*`/`-chunk-same`/`-layout-same` cases — 68 rows, all byte-identical (§38.12). Two shapes stay outside the guarantee: without `--backup-file` the candidate keeps the critical
+  region in its own `/run/mdadm/mdadm-grow-<name>.<pid>.backup` instead of upstream's spare disk (§38.2 item 1, a
+  documented deviation — the reshaped result is md5-identical at every sampling round (D7/D8)), and *resuming* an
+  interrupted reshape (`--grow --continue`, or `--update=revert-reshape` once the 0.90 `minor_version` is
+  above 90) is judged not evidencable on a pure CLI/sysfs surface: §38.11 records the verdict together with
+  the two preconditions for reopening the family.
   Same-level online growth of RAID0 and RAID10 is refused; RAID0/linear `--size` changes and RAID0
   `--size=max` are refused.
   Whether a takeover actually works depends on your kernel; unverified combinations must not be tried on production data.

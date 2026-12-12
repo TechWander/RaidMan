@@ -198,7 +198,7 @@ Default layout: `/usr/local/bin/raidman`, `/usr/local/bin/raidman-mdadm`, `/usr/
 ├── scripts/                   # dev, install, test-all, cli-compat, cli-hints, e2e-api,
 │                              # integration-test, mdadm-parity, vm-test
 ├── deploy/                    # raidman.service, raidman.env.example, nginx.conf.example
-└── docs/                      # feature audit, performance comparison, screenshots
+└── docs/                      # feature audit, performance comparison, release notes, screenshots
 ```
 
 Request path: `web/ (Vue SPA) → raidman-server (axum, JWT) → raidman-core → /sys + ioctl(/dev/md*)`, and
@@ -413,7 +413,7 @@ npm --prefix web run build
 Individual suites:
 
 ```bash
-./scripts/cli-compat.sh                   # 217 mdadm-style contract cases
+./scripts/cli-compat.sh                   # 239 mdadm-style contract cases
 ./scripts/cli-hints.sh                    # 4 error-hint contract cases (advanced CLI only)
 SKIP_BUILD=1 ./scripts/e2e-api.sh         # 45 API checks against an isolated simulation backend
 sudo env RAIDMAN_ALLOW_DESTRUCTIVE=1 ./scripts/integration-test.sh   # real loop devices
@@ -488,7 +488,40 @@ Cases whose immediate sysfs member snapshot can catch the kernel's asynchronous 
 returns to `idle`; the immediate one is kept as diagnostics only.
 The exhaustive per-mode and per-option matrix, the marker definitions and the verification logs are
 maintained in [README.zh-CN.md](README.zh-CN.md#已知边界与-mdadm-兼容矩阵) and
-[docs/feature-audit.md](docs/feature-audit.md).
+[docs/feature-audit.md](docs/feature-audit.md). The matrix has 59 rows (18 operation modes, 22 key
+options and 19 further options/declared gaps — some rows group several spellings); at the
+`parity-v70` baseline they break down as **30 implemented / 27 implemented with limits /
+1 partial / 1 not applicable**, i.e. **no row is left unimplemented**, and §5 of
+[docs/feature-audit.md](docs/feature-audit.md) has no open item either.
+
+### Release notes and version history
+
+[docs/release-notes/parity-v70.md](docs/release-notes/parity-v70.md) is the release record for the
+current baseline (tag `parity-v70`, annotated, pointing at code commit `e5d9bd1` — the repository's
+first tag): artifact md5/size, the gate table, the per-item evidence for what closed since
+parity-v69, the four shapes that stay outside the guarantee by decision, and the full baseline
+history. Case counts come from the per-line tally of each run report (`PASS   `/`FAIL   `/`KNOWN`):
+
+| Baseline | Cases | FAIL | KNOWN | What is documented about the run |
+|---|---|---|---|---|
+| v14 | 151 | 0 | 23 | earliest baseline whose report is still recomputable |
+| v26 | 298 | 0 | 8 | — |
+| v41 | 383 | 0 | 2 | — |
+| v46 | 414 | 0 | 1 | — |
+| v56 | 575 | 0 | 1 | — |
+| v62 | 691 | 0 | 3 | — |
+| v64 | 705 | 0 | 3 | `mdadm.conf` `SYSFS` family (`sysfs-*`, 11 — §32) |
+| v66 | 705 | 0 | 1 | 0.90 add-disk write side became an ordinary assertion (§33) |
+| v67 | 747 | 1 | 0 | no-backup shrink family + `ext-*` (30 — §35/§36), `PARITY-GROW-SHRINK` retired |
+| v69 | 752 | 0 | 0 | first fully green run (readdir order + `map_dev` full name, §35.10) |
+| **v70** | **820** | **0** | **0** | **the seventeen 0.90 grow families (68 rows) entered the suite (§38.12)** |
+
+No case was ever dropped or downgraded: the suite only grew, from 151 to 820. The families added
+between v14 and v46 — the bitmap chain, `0.90`/`1.0`/`1.1` metadata, named arrays,
+`--dump`/`--restore`, the config-file warning family, the parse-time syntax gates, the create-time
+disk checks, the whole `--incremental` chain and the POLICY-line → `--udev-rules` generator — are
+logged as the delta of that stretch rather than per round; single-round attribution is only reliable
+from §32 onwards.
 
 Known boundary markers accepted by the parity script:
 

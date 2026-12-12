@@ -76,6 +76,8 @@ RAIDman 用 Rust 和 TypeScript 实现 Linux 软件 RAID（md）的日常管理�
 
 对照基线为上游 [mdadm(8)](https://man7.org/linux/man-pages/man8/mdadm.8.html) 的主要操作模式和关键选项。状态含义：**已实现**表示有完整原生代码路径；**已实现但受限**表示仅支持特定格式、级别、组合或内核能力；**未实现**表示明确拒绝或仅解析而不产生效果；**不适用**表示该选项与指定模式组合无关。
 
+下表共 59 行（18 个操作模式、22 个关键选项、19 个其他常见选项与明确缺口），在 `parity-v70` 基线下是 **0 行未实现 / 1 行部分实现 / 27 行已实现但受限 / 30 行已实现**；每行的上游源码位置、逐字文案与对拼证据记在 `docs/feature-audit.md`，本基线的构件身份与验收数字见 [docs/release-notes/parity-v70.md](docs/release-notes/parity-v70.md)。
+
 #### 操作模式
 
 | 模式 | 状态 | 当前范围与限制 |
@@ -152,6 +154,30 @@ RAIDman 用 Rust 和 TypeScript 实现 Linux 软件 RAID（md）的日常管理�
 
 不适用组合：`--build` 与 `--metadata` 不适用并会被拒绝，但 `--build --bitmap=<路径>` 按上游 Build.c 有效（内部/clustered 位图与 `--build` 互斥）；`--spare-devices` 仅适用于 create；`--bitmap-chunk` 在不使用位图时上游只是不消费该值，不会额外报错。
 
+### 版本历史与发布说明
+
+兼容性以 `scripts/mdadm-parity.sh` 的基线轮次记账，只增不减：v14 的 151 例到今天 820 例没有删除或降级过任何历史案例。
+
+| 基线 | 案例 | FAIL / KNOWN | 备注 |
+|---|---|---|---|
+| v14 | 151 | 0 / 23 | 报告仍可逐行复算的最早基线 |
+| v26 | 298 | 0 / 8 | — |
+| v41 | 383 | 0 / 2 | — |
+| v46 | 414 | 0 / 1 | — |
+| v56 | 575 | 0 / 1 | — |
+| v62 | 691 | 0 / 3 | — |
+| v64 | 705 | 0 / 3 | `mdadm.conf` 的 `SYSFS` 行家族（`sysfs-*`，11，第 32 节） |
+| v66 | 705 | 0 / 1 | 0.90 加盘写侧从 `PARITY-MANAGE-090` 翻成普通断言（第 33 节） |
+| v67 | 747 | 1 / 0 | 无备份收缩族 + external 拒绝族（`ext-*`，30），`PARITY-GROW-SHRINK` 摘除（第 35、36 节） |
+| v69 | 752 | 0 / 0 | 首次全绿（readdir 序与 `map_dev` 全名两处修正，第 35.10 节） |
+| **v70** | **820** | **0 / 0** | **0.90 grow 族十七支（68 行）首次入表，原生 CLI/sysfs 面全量覆盖（第 38.12 节）** |
+
+表中数字按各轮报告的逐行计数（`PASS   `/`FAIL   `/`KNOWN`）核对；v14→v46 期间新增的用例族清单
+（位图全链、元数据 0.90/1.0/1.1、命名阵列、`--dump`/`--restore`、配置告警族、`--incremental` 整链、
+POLICY → `--udev-rules`）在那一段里是合计记账的，未再按单轮拆分。完整表格（含各轮构件 md5）
+与验收明细见 [docs/release-notes/parity-v70.md](docs/release-notes/parity-v70.md)；
+`parity-v70` 是仓库第一个 git 标签（注解标签，指向代码提交 `e5d9bd1`）。
+
 ### 真实 mdadm 运行时对比边界
 
 对比基线为 Ubuntu 24.04 上游 `mdadm - v4.3 - 2024-02-15 - Ubuntu 4.3-1ubuntu2.1`。`scripts/mdadm-parity.sh` 在真实 loop 设备上分别运行两套实现，比较退出码、sysfs 状态、稳定超级块和跨实现 Examine；以下 marker 是脚本认可的已知边界：
@@ -223,7 +249,7 @@ RAIDman 用 Rust 和 TypeScript 实现 Linux 软件 RAID（md）的日常管理�
 ├── web/                       # Vue 3 + TypeScript + Vite
 ├── scripts/                   # 安装、开发、测试、CLI 契约、E2E、虚拟机脚本
 ├── deploy/                    # systemd、环境变量和 nginx 模板
-└── docs/                      # 功能审查、效率对比、界面截图
+└── docs/                      # 功能审查、效率对比、发布说明、界面截图
 ```
 
 ## 环境要求
